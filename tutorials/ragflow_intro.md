@@ -1,4 +1,4 @@
-# A chat that reads FAO-56
+# RAGFlow Intro
 
 In [Task P2](../tasks/p2.md) the planner answers a grower with a number: water for 38 minutes, or don't water today. Every number comes from **FAO-56**, [FAO Irrigation and Drainage Paper 56](https://www.fao.org/4/x0490E/x0490e00.htm), chapters 5, 6, 8 and Annex 8. You researched those chapters, saved the findings, and turned them into a skill. The book was the source of truth. The model was not allowed to invent a Kc.
 
