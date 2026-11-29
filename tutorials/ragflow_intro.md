@@ -155,11 +155,11 @@ curl -fsSL -o fao56-ch8.html  "$base/x0490e0e.htm"   # chapter 8, the soil bucke
 curl -fsSL -o fao56-annex8.html "$base/x0490e0p.htm" # Annex 8, a worked irrigation schedule
 ```
 
-The company notes are already in this repo, in [`../agropilot-notes/`](agropilot-notes/):
+The company notes are already in this repo, in [`agropilot-notes/`](../agropilot-notes/):
 
-- [`agropilot-emitters.md`](agropilot-notes/agropilot-emitters.md) — which DripNet PC emitter to fit, including the clay-loam trial
-- [`agropilot-set-length.md`](agropilot-notes/agropilot-set-length.md) — the 4-hour cap, dated 2025-11-01
-- [`agropilot-bulletin-2026-03.md`](agropilot-notes/agropilot-bulletin-2026-03.md) — tomato on loam drops to 3 hours from 2026-03-01
+- [`agropilot-emitters.md`](../agropilot-notes/agropilot-emitters.md) — which DripNet PC emitter to fit, including the clay-loam trial
+- [`agropilot-set-length.md`](../agropilot-notes/agropilot-set-length.md) — the 4-hour cap, dated 2025-11-01
+- [`agropilot-bulletin-2026-03.md`](../agropilot-notes/agropilot-bulletin-2026-03.md) — tomato on loam drops to 3 hours from 2026-03-01
 
 Upload those three files as they are. 
 
