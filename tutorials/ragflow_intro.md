@@ -89,7 +89,7 @@ You will index two kinds of files:
 
 ### Run RAGFlow with Docker Compose
 
-You need a Linux server or a Windows laptop with at least 4 CPU cores, 16 GB of RAM free for Docker, and 50 GB disk. No GPU needed. macOS is not supported.
+You need a Linux server or a Windows laptop with at least 4 CPU cores, 16 GB of RAM free for Docker, and 50 GB disk. No GPU needed.
 
 [Install Docker](https://docs.docker.com/get-started/get-docker/): Docker Engine on Linux, or Docker Desktop on Windows. Both include Docker Compose.
 

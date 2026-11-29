@@ -228,8 +228,23 @@ Please complete the Onboarding tutorial **before the course begins (01/11/26)**:
 
 
 <tr>
+ <td align="center" colspan="8"><br><b>Task P3: <a href="tasks/p3.md">CI/CD for the full stack</a></b><br><br></td>
+</tr>
+
+
+<tr>
  <td align="center" colspan="8"><br><b><a href="tasks/mid_project.md">Mid-project</a></b><br><br></td>
 </tr>
+
+<tr>
+ <td>19</td>
+ <td>AI</td>
+ <td><a href="tutorials/ragflow_intro.md">RAGFlow Intro</a></td>
+ <td align="center"></td>
+ <td align="center"></td>
+ <td align="center"></td>
+</tr>
+
 
 
 </table>
