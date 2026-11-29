@@ -91,7 +91,19 @@ You will index two kinds of files:
 
 You need a Linux server or a Windows laptop with at least 4 CPU cores, 16 GB of RAM free for Docker, and 50 GB disk. No GPU needed.
 
-[Install Docker](https://docs.docker.com/get-started/get-docker/): Docker Engine on Linux, or Docker Desktop on Windows. Both include Docker Compose.
+[Install Docker](https://docs.docker.com/get-started/get-docker/) by:
+
+```bash
+curl -fsSL https://get.docker.com | sudo sh
+```
+
+To allow runnign Docker without `sudo`: 
+
+```bash
+sudo usermod -aG docker $USER
+```
+
+Then log out (`exit`) and back in.
 
 > [!NOTE]
 > On Windows, Docker Desktop runs containers in a small Linux VM (WSL2), which by default gets only half of your laptop's RAM. On a 16 GB laptop that's not enough for RAGFlow.
