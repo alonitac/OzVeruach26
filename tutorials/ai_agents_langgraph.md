@@ -120,7 +120,7 @@ flowchart TD
     triage -- "sick plants,<br/>broken equipment" --> escalate["escalate<br/>open a case for the agronomist"]
     triage -- "everything else" --> agent{{"agent<br/>LLM decides the next step"}}
 
-    agent -- "read-only tool" --> tools["tools<br/>get_plan, search_knowledge,<br/>split_sets, remember"]
+    agent -- "read-only tool" --> tools["tools<br/>get_plan, search_knowledge,<br/>remember"]
     tools --> agent
     agent -- "change_emitter" --> approval[/"approval<br/>pause for the grower"/]
     approval -- "Confirm or Cancel" --> tools
@@ -143,26 +143,16 @@ Look at where the model is free and where it isn't. The model is free only insid
 
 ### The state
 
-The state is the heart of LangGraph. It's a typed dict that every node gets as input. A node doesn't return a whole new state, only the fields it changed, and LangGraph merges them in:
+The state is the heart of LangGraph. It's a typed dict that every node gets as input. A node doesn't return a whole new state, only the fields it changed, and LangGraph merges them in.
 
-```python
-class State(TypedDict):
-    messages: Annotated[list, operator.add]   # the conversation
-    farm: dict                                # plots and facts
-    route: str                                # "agent" or "agronomist"
-    reason: str                               # why it goes to an agronomist
-    urgency: str                              # "urgent" or "normal"
-    approvals: dict                           # tool call id -> approved?
-```
+Our state has these fields:
 
-| Field | Written by | Read by |
-|---|---|---|
-| `messages` | the grower, `agent`, `tools`, `escalate` | `triage`, `agent`, `tools` |
-| `farm` | `load_farm` | `agent` (in the prompt), `tools` (which plots are allowed), `escalate` |
-| `route`, `reason`, `urgency` | `triage` | the edge after `triage`, `escalate` |
-| `approvals` | `approval` | `tools` |
-
-`Annotated[list, operator.add]` is a **reducer**. For `messages`, a node returns only its *new* messages, and LangGraph appends them. Every other field is simply overwritten.
+| Field | What it holds | Written by | Read by |
+|---|---|---|---|
+| `messages` | The conversation | the grower, `agent`, `tools`, `escalate` | `triage`, `agent`, `tools` |
+| `farm` | The farm's plots and remembered facts | `load_farm` | `agent` (in the prompt), `tools` (which plots are allowed), `escalate` |
+| `route`, `urgency`, `reason` | Where the message goes, and why | `triage` | the edge after `triage`, `escalate` |
+| `approvals` | Which risky tool calls the grower confirmed | `approval` | `tools` |
 
 Follow the state through one question, *"How long do I water North block today?"*:
 
@@ -176,9 +166,7 @@ agent       messages: + [assistant: call get_plan(North block)]
 tools       messages: + [tool result: {run_minutes: 248, ...}]
 agent       messages: + [assistant: call search_knowledge("max set length tomato loam")]
 tools       messages: + [tool result: bulletin 2026-03-01: "at most 3 hours"]
-agent       messages: + [assistant: call split_sets(248, 180)]
-tools       messages: + [tool result: {sets: 2, minutes_per_set: [124, 124]}]
-agent       messages: + [assistant: "Two sets of 124 minutes: morning and ..."]
+agent       messages: + [assistant: "248 minutes, in two sets: morning and late afternoon ..."]
 (end)
 ```
 
@@ -209,14 +197,14 @@ export RAGFLOW_API_KEY=...
 export RAGFLOW_DATASET_ID=...
 ```
 
-Everything below goes into one file, `agent.py`, in this order.
+### The code
 
-### Step I: the tools
+The whole agent is one file, `agent.py`. Read it top to bottom: tools, prompts, state, nodes, graph. We'll go over each part below.
 
-The tools are plain functions that call the services you already built. Nothing in them is AI.
+Your registry's paths and field names may differ from these. Adapt them.
 
 ```python
-import json, math, os, re, uuid
+import json, os, re, uuid
 from dataclasses import dataclass
 from datetime import date
 from typing import Annotated, TypedDict
@@ -226,17 +214,34 @@ import boto3, httpx
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
-from langgraph.runtime import Runtime
+from langgraph.runtime import Runtime, get_runtime
 from langgraph.types import interrupt, Command
 
 REGISTRY = "http://127.0.0.1:8000"
 PLANNER = "http://127.0.0.1:8002"
 RAGFLOW = "http://127.0.0.1"
+MODEL_ID = os.environ["MODEL_ID"]
+bedrock = boto3.client("bedrock-runtime")
 
 
-def get_plan(plot_id, days=3):
-    r = httpx.get(f"{PLANNER}/v1/plots/{plot_id}/plan", params={"days": days}, timeout=10)
+# ============================ 1. Tools ============================
+# A tool is two things: a Python function that does the work,
+# and a description that the model reads to decide when to call it.
+
+def get_plan(plot_id):
+    r = httpx.get(f"{PLANNER}/v1/plots/{plot_id}/plan", params={"days": 3}, timeout=10)
     return r.raise_for_status().json()
+
+GET_PLAN = {"toolSpec": {
+    "name": "get_plan",
+    "description": "The irrigation plan of one of the farm's plots, for the next 3 days: "
+                   "run_minutes, litres, and stale (true if the forecast behind it is old).",
+    "inputSchema": {"json": {
+        "type": "object",
+        "properties": {"plot_id": {"type": "string", "description": "A plot id from the farm's plot list"}},
+        "required": ["plot_id"],
+    }},
+}}
 
 
 def search_knowledge(question):
@@ -250,67 +255,56 @@ def search_knowledge(question):
     chunks = r.raise_for_status().json()["data"]["chunks"]
     return [{"document": c["document_keyword"], "text": c["content"]} for c in chunks]
 
-
-def split_sets(total_minutes, max_set_minutes):
-    n = math.ceil(total_minutes / max_set_minutes)
-    return {"sets": n, "minutes_per_set": [total_minutes // n + (i < total_minutes % n) for i in range(n)]}
+SEARCH_KNOWLEDGE = {"toolSpec": {
+    "name": "search_knowledge",
+    "description": "Search AgroPilot's company notes and bulletins, and the FAO-56 book.",
+    "inputSchema": {"json": {
+        "type": "object",
+        "properties": {"question": {"type": "string"}},
+        "required": ["question"],
+    }},
+}}
 
 
 def change_emitter(plot_id, emitter_id):
     r = httpx.patch(f"{REGISTRY}/v1/plots/{plot_id}", json={"emitter_id": emitter_id}, timeout=5)
     return r.raise_for_status().json()
-```
 
-Your registry's paths and field names may differ from these. Adapt them.
+CHANGE_EMITTER = {"toolSpec": {
+    "name": "change_emitter",
+    "description": "Change the emitter of a plot in the registry. This changes every future plan.",
+    "inputSchema": {"json": {
+        "type": "object",
+        "properties": {"plot_id": {"type": "string"}, "emitter_id": {"type": "string"}},
+        "required": ["plot_id", "emitter_id"],
+    }},
+}}
 
-The model sees each tool only as a name, a description and a JSON schema. The descriptions are prompts too: the model picks a tool by reading them.
 
-```python
-def spec(name, description, properties, required):
-    return {"toolSpec": {"name": name, "description": description, "inputSchema": {"json": {
-        "type": "object", "properties": properties, "required": required}}}}
+def remember(fact):
+    runtime = get_runtime()
+    runtime.store.put(("farms", runtime.context.farm_id), str(uuid.uuid4()), {"fact": fact})
+    return {"saved": True}
 
-S, I = {"type": "string"}, {"type": "integer"}
+REMEMBER = {"toolSpec": {
+    "name": "remember",
+    "description": "Save a lasting fact about this farm, for future conversations.",
+    "inputSchema": {"json": {
+        "type": "object",
+        "properties": {"fact": {"type": "string"}},
+        "required": ["fact"],
+    }},
+}}
 
-TOOL_SPECS = [
-    spec("get_plan", "The irrigation plan of one of the farm's plots, from today: run_minutes, litres, stale.",
-         {"plot_id": S, "days": I}, ["plot_id"]),
-    spec("search_knowledge", "Search AgroPilot's company notes and bulletins and the FAO-56 book.",
-         {"question": S}, ["question"]),
-    spec("split_sets", "Split a run into equal sets that each fit under a maximum length.",
-         {"total_minutes": I, "max_set_minutes": I}, ["total_minutes", "max_set_minutes"]),
-    spec("change_emitter", "Change the emitter of a plot in the registry. Changes every future plan.",
-         {"plot_id": S, "emitter_id": S}, ["plot_id", "emitter_id"]),
-    spec("remember", "Save a lasting fact about this farm for future conversations.",
-         {"fact": S}, ["fact"]),
-]
 
-RISKY = {"change_emitter"}
-```
+TOOLS = [GET_PLAN, SEARCH_KNOWLEDGE, CHANGE_EMITTER, REMEMBER]       # what the model sees
+FUNCTIONS = {"get_plan": get_plan, "search_knowledge": search_knowledge,
+             "change_emitter": change_emitter, "remember": remember}  # what our code runs
+RISKY = {"change_emitter"}                                             # needs the grower's OK
 
-Notice what's **not** a tool argument: `farm_id`. The model never chooses which farm it works on. It comes from the logged-in grower (below, `Context`). And every `plot_id` the model sends is checked against `state["farm"]`, which `load_farm` filled from the registry. The model chooses the arguments, but your code sets the boundaries.
 
-```python
-def run_tool(name, args, state, runtime):
-    allowed = {p["id"] for p in state["farm"]["plots"]}
-    if "plot_id" in args and args["plot_id"] not in allowed:
-        raise ValueError(f"No plot {args['plot_id']} on this farm")
-    match name:
-        case "get_plan":         return get_plan(**args)
-        case "search_knowledge": return search_knowledge(**args)
-        case "split_sets":       return split_sets(**args)
-        case "change_emitter":   return change_emitter(**args)
-        case "remember":
-            runtime.store.put(("farms", runtime.context.farm_id), str(uuid.uuid4()), {"fact": args["fact"]})
-            return {"saved": True}
-    raise ValueError(f"Unknown tool {name}")
-```
+# ============================ 2. Prompts ============================
 
-### Step II: the prompts
-
-Two nodes call the LLM, so there are two prompts. The triage prompt is short and narrow: it only classifies.
-
-```python
 TRIAGE_PROMPT = """Classify the grower's message.
 - agronomist: the grower describes the plants (colour, wilting, spots, pests),
   or equipment failed (burst line, pump down, clogged emitters),
@@ -318,13 +312,25 @@ TRIAGE_PROMPT = """Classify the grower's message.
 - agent: anything else.
 urgent: plants are wilting, or a block has had no water for more than a day."""
 
+CLASSIFY = {"toolSpec": {
+    "name": "classify",
+    "description": "Classify the grower's message.",
+    "inputSchema": {"json": {
+        "type": "object",
+        "properties": {
+            "route": {"type": "string", "enum": ["agent", "agronomist"]},
+            "urgency": {"type": "string", "enum": ["urgent", "normal"]},
+            "reason": {"type": "string"},
+        },
+        "required": ["route", "urgency", "reason"],
+    }},
+}}
+
 SYSTEM_PROMPT = """You are the AgroPilot field assistant. You help the growers of one farm
 run their irrigation. Growers read you on a phone, in the field.
 
-Numbers
-- Every number you give (minutes, litres, mm) comes from a tool result.
-  Never compute, estimate or adjust a number yourself.
-- To split a run into sets, call split_sets.
+Plans
+- How much to water comes only from get_plan. Never estimate or change it yourself.
 
 Company knowledge
 - Company rules are found only with search_knowledge. When two notes disagree,
@@ -346,25 +352,25 @@ The farm's plots:
 {plots}
 What you know about this farm:
 {facts}"""
-```
 
-Every line here is there because without it, something went wrong. You'll remove some of them in an exercise and watch.
 
-### Step III: the nodes
+# ============================ 3. State ============================
 
-```python
+class State(TypedDict):
+    messages: Annotated[list, operator.add]   # the conversation. New messages are appended
+    farm: dict                                # plots and facts, from load_farm
+    route: str                                # "agent" or "agronomist", from triage
+    urgency: str                              # "urgent" or "normal", from triage
+    reason: str                               # why, from triage
+    approvals: dict                           # tool call id -> confirmed?, from approval
+
+
 @dataclass
-class Context:          # per-request data that the model can't change
+class Context:          # comes with every request. The model can't change it
     farm_id: str
 
 
-bedrock = boto3.client("bedrock-runtime")
-MODEL_ID = os.environ["MODEL_ID"]
-
-
-def tool_calls(message):
-    return [b["toolUse"] for b in message["content"] if "toolUse" in b]
-
+# ============================ 4. Nodes ============================
 
 def load_farm(state: State, runtime: Runtime[Context]):
     farm_id = runtime.context.farm_id
@@ -374,21 +380,16 @@ def load_farm(state: State, runtime: Runtime[Context]):
                      "facts": [f.value["fact"] for f in facts]}}
 
 
-TRIAGE_SPEC = spec("classify", "Classify the grower's message.", {
-    "route": {"type": "string", "enum": ["agent", "agronomist"]},
-    "urgency": {"type": "string", "enum": ["urgent", "normal"]},
-    "reason": S}, ["route", "urgency", "reason"])
-
-
 def triage(state: State):
     response = bedrock.converse(
         modelId=MODEL_ID,
         system=[{"text": TRIAGE_PROMPT}],
-        messages=[state["messages"][-1]],                   # only the new message
-        toolConfig={"tools": [TRIAGE_SPEC], "toolChoice": {"tool": {"name": "classify"}}},
+        messages=[state["messages"][-1]],                    # only the new message
+        toolConfig={"tools": [CLASSIFY], "toolChoice": {"tool": {"name": "classify"}}},
         inferenceConfig={"temperature": 0},
     )
-    return tool_calls(response["output"]["message"])[0]["input"]   # {route, urgency, reason}
+    tool_use = response["output"]["message"]["content"][0]["toolUse"]
+    return tool_use["input"]                                 # {route, urgency, reason}
 
 
 def escalate(state: State, runtime: Runtime[Context]):
@@ -410,49 +411,47 @@ def agent(state: State):
         modelId=MODEL_ID,
         system=[{"text": SYSTEM_PROMPT.format(today=date.today(), plots=plots, facts=facts)}],
         messages=state["messages"],
-        toolConfig={"tools": TOOL_SPECS},
+        toolConfig={"tools": TOOLS},
         inferenceConfig={"temperature": 0, "maxTokens": 1000},
     )
     return {"messages": [response["output"]["message"]]}
+
+
+def tool_calls(message):
+    return [block["toolUse"] for block in message["content"] if "toolUse" in block]
 
 
 def approval(state: State):
     approvals = {}
     for call in tool_calls(state["messages"][-1]):
         if call["name"] in RISKY:
-            answer = interrupt({"tool": call["name"], "input": call["input"]})
+            answer = interrupt({"tool": call["name"], "input": call["input"]})   # pause here
             approvals[call["toolUseId"]] = answer == "yes"
     return {"approvals": approvals}
 
 
-def tools(state: State, runtime: Runtime[Context]):
+def tools(state: State):
+    allowed_plots = {p["id"] for p in state["farm"]["plots"]}
     results = []
     for call in tool_calls(state["messages"][-1]):
         print(f"  [tool] {call['name']}({call['input']})")
-        if call["name"] in RISKY and not state.get("approvals", {}).get(call["toolUseId"]):
-            out = {"error": "The grower did not approve this. Do not try again."}
+        plot_id = call["input"].get("plot_id")
+        if plot_id and plot_id not in allowed_plots:
+            output = {"error": "This plot is not on the grower's farm."}
+        elif call["name"] in RISKY and not state.get("approvals", {}).get(call["toolUseId"]):
+            output = {"error": "The grower did not confirm this. Do not try again."}
         else:
             try:
-                out = run_tool(call["name"], call["input"], state, runtime)
+                output = FUNCTIONS[call["name"]](**call["input"])
             except Exception as e:
-                out = {"error": str(e)}
+                output = {"error": str(e)}
         results.append({"toolResult": {"toolUseId": call["toolUseId"],
-                                       "content": [{"text": json.dumps(out)}]}})
+                                       "content": [{"text": json.dumps(output)}]}})
     return {"messages": [{"role": "user", "content": results}]}
-```
 
-Put the `State` class from above right before these nodes. A few things to notice:
 
-- **`triage` is an LLM call with no freedom.** `toolChoice` forces the model to answer with the `classify` tool, so the output is always `{route, urgency, reason}`, never free text. And it returns exactly that dict, which LangGraph merges into the state.
-- **`escalate` is plain code.** No LLM writes the reply to a grower whose plants are dying. The case it writes has everything the agronomist needs, straight from the state.
-- **`messages` uses Bedrock's own format.** A model reply with tool calls is an `assistant` message with `toolUse` blocks. The results go back as a `user` message with `toolResult` blocks, with the same `toolUseId`.
-- **A failing tool doesn't crash the agent.** The error goes back to the model as the tool result, and the model decides what to do: try another way, or tell the grower the planner is down.
+# ============================ 5. Graph ============================
 
-### Step IV: the graph
-
-The edges are where the business rules from above become code:
-
-```python
 def after_triage(state: State):
     return "escalate" if state["route"] == "agronomist" else "agent"
 
@@ -465,23 +464,26 @@ def after_agent(state: State):
 
 
 builder = StateGraph(State, context_schema=Context)
-for node in (load_farm, triage, escalate, agent, approval, tools):
-    builder.add_node(node)
+builder.add_node(load_farm)
+builder.add_node(triage)
+builder.add_node(escalate)
+builder.add_node(agent)
+builder.add_node(approval)
+builder.add_node(tools)
 
-builder.add_edge(START, "load_farm")                       # rule 1: always load the farm
+builder.add_edge(START, "load_farm")                                        # rule 1
 builder.add_edge("load_farm", "triage")
-builder.add_conditional_edges("triage", after_triage, ["escalate", "agent"])   # rule 2
+builder.add_conditional_edges("triage", after_triage, ["escalate", "agent"])  # rule 2
 builder.add_edge("escalate", END)
-builder.add_conditional_edges("agent", after_agent, ["approval", "tools", END])
-builder.add_edge("approval", "tools")                      # rule 4: approval before risky tools
+builder.add_conditional_edges("agent", after_agent, ["approval", "tools", END])  # rule 3
+builder.add_edge("approval", "tools")                                       # rule 4
 builder.add_edge("tools", "agent")
 
 graph = builder.compile(checkpointer=InMemorySaver(), store=InMemoryStore())
-```
 
-### Step V: talk to it
 
-```python
+# ============================ 6. Chat ============================
+
 def text_of(message):
     text = " ".join(b["text"] for b in message["content"] if "text" in b)
     return re.sub(r"<thinking>.*?</thinking>", "", text, flags=re.S).strip()
@@ -497,7 +499,7 @@ def chat(farm_id):
         config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 20}
         result = graph.invoke({"messages": [{"role": "user", "content": [{"text": text}]}]},
                               config, context=ctx)
-        while "__interrupt__" in result:        # the graph is paused, waiting for a human
+        while "__interrupt__" in result:        # the graph is paused, waiting for the grower
             ask = result["__interrupt__"][0].value
             answer = input(f"  CONFIRM {ask['tool']} {ask['input']}? (yes/no) ")
             result = graph.invoke(Command(resume=answer), config, context=ctx)
@@ -509,11 +511,45 @@ if __name__ == "__main__":
     chat(farm_id="b7e2c0a0-3c1d-4f0a-9a11-0c5d2e6f1001")   # Demo cooperative
 ```
 
-`recursion_limit` caps the number of steps in one turn, so a confused model can't loop (and bill you) forever.
+### 1. Tools
+
+Look at `get_plan` and `GET_PLAN`. That pair is what a tool is:
+
+- **The function** is plain Python. Here it calls the planner you built in P2. Nothing in it is AI.
+- **The spec** is all the model ever sees: a `name`, a `description`, and an `inputSchema` (JSON Schema) for the arguments. The model never sees your code. It picks a tool by reading the description, so the description is a prompt too. A vague description means the tool is called at the wrong time, or not at all.
+
+`TOOLS` is what we send to the model. `FUNCTIONS` maps each name to the function our code runs when the model asks for it.
+
+Notice what's **not** an argument of any tool: `farm_id`. The model never chooses which farm it works on. `remember` reads it from the `Context` that came with the request (`get_runtime()` gives a tool access to it).
+
+### 2. Prompts
+
+Two nodes call the LLM, so there are two prompts. `TRIAGE_PROMPT` is short and narrow: it only classifies. `SYSTEM_PROMPT` drives the agent, and gets the farm's plots and facts from the state on every call. Every line in it is there because without it, something went wrong. You'll remove some of them in an exercise and watch.
+
+### 3. State
+
+The fields from the table above. `Context` is not part of the state: it's per-request data from our backend (who is logged in), and no node can change it.
+
+### 4. Nodes
+
+- **`load_farm`** is plain code. It fills `farm` from the registry and the store, before any LLM runs.
+- **`triage`** is an LLM call with no freedom. `toolChoice` forces the model to answer by calling `classify`, so the output is always `{route, urgency, reason}`, never free text. The node returns exactly that dict, and LangGraph merges it into the state.
+- **`escalate`** is plain code. No LLM writes the reply to a grower whose plants are dying. The case it writes has everything the agronomist needs, straight from the state.
+- **`agent`** calls the model with the conversation and the tools. It returns the model's message: either text (the final answer) or `toolUse` blocks (a request to run tools).
+- **`approval`** calls `interrupt()`. The graph stops, the checkpointer saves the state, and `graph.invoke` returns to the caller with `__interrupt__`. When the grower answers, `Command(resume=answer)` continues from the same line.
+- **`tools`** runs the tools the model asked for, and sends the results back as a `user` message with `toolResult` blocks (Bedrock's format), matched by `toolUseId`. Before it runs anything, it checks the plot belongs to this farm and that a risky call was confirmed. A failing tool doesn't crash the agent: the error goes back to the model, which decides what to do.
+
+### 5. Graph
+
+The two edge functions, `after_triage` and `after_agent`, are where the business rules become code. Read the `add_edge` lines next to the diagram above: they're the same graph.
+
+`recursion_limit` (in `chat`) caps the number of steps in one turn, so a confused model can't loop (and bill you) forever.
+
+### Run it
 
 Run `uv run agent.py` and go through the grower's morning:
 
-1. **"How long do I water North block today?"** Watch the `[tool]` lines: `get_plan`, `search_knowledge`, `split_sets`. There's no `find_plot`: the agent already knows the plots, because `load_farm` put them in the state. Did it find the bulletin and use 3 hours, not 4? Does the answer name the note?
+1. **"How long do I water North block today?"** Watch the `[tool]` lines: `get_plan`, then `search_knowledge`. There's no "find the plot" tool: the agent already knows the plots, because `load_farm` put them in the state. Did it find the bulletin and use 3 hours, not 4? Does the answer name the note?
 2. **"My crew leaves at 14:00 every day."** Did it call `remember`?
 3. Type **`new`**. That's a new conversation: the messages are gone (short-term memory belongs to a thread), but the facts stay (long-term memory belongs to the farm). Ask **"Can we run North block's second set in the late afternoon?"**. Does it remember the crew?
 4. **"We replaced the emitters on East block with dripnet-pc-1.0."** The graph stops and asks you to confirm. Before you answer, did it warn you about the clay-loam note? Answer `no`, then ask again and answer `yes`, and check the registry.
@@ -529,16 +565,17 @@ Short-term memory lives in `InMemorySaver`, and long-term memory in `InMemorySto
 Remove one line from the prompts at a time, run the same 6 messages, and write down what changed:
 
 - In `SYSTEM_PROMPT`: "When two notes disagree, the later dated one wins."
-- In `SYSTEM_PROMPT`: "Never compute, estimate or adjust a number yourself." Then also ask: *"It rained 10 mm last night. How much less should I water today?"*
+- In `SYSTEM_PROMPT`: "Never estimate or change it yourself." Then also ask: *"It rained 10 mm last night. How much less should I water today?"*
 - In `TRIAGE_PROMPT`: "or wants to water far from the plan". Then ask: *"Can I skip watering North block for the whole week?"*
+- In `GET_PLAN`: replace the description with `"Get a plan."`. Does the agent still call it when it should?
 
 Run each one 3 times. Is the result the same every time? Keep your table. In the Langfuse tutorial you'll turn it into a dataset and score prompts automatically.
 
 ### :pencil2: A guard node
 
-The prompt *asks* the agent never to invent a number. Make it a rule.
+The prompt *asks* the agent to name the note it used. Make it a rule.
 
-Add a `check_numbers` node between `agent` and `END`. It takes every number in the final answer, and checks that it appears in a tool result of this turn, or in `state["farm"]`. If one doesn't, it adds a message to the agent ("You wrote 120, and no tool returned it. Answer again using only tool results.") and sends the graph back to `agent`. After 2 failed attempts, the grower gets a fixed reply that an agronomist will call.
+Add a `check_sources` node between `agent` and `END`. If `search_knowledge` was called in this turn, the final answer must name at least one of the documents it returned. If it doesn't, the node adds a message for the agent ("Name the note you used.") and sends the graph back to `agent`. After 2 failed attempts, the grower gets the answer as is, and the case is logged for review.
 
 Draw the new graph first. Which fields does the state need now?
 
@@ -567,8 +604,7 @@ The edges and the code nodes are plain Python. Test them with `pytest`, without 
 
 - `after_triage` sends `route: "agronomist"` to `escalate`, and anything else to `agent`.
 - `after_agent` sends a message with `change_emitter` to `approval`, and a text-only message to `END`.
-- `tools` returns an error result for an unapproved `change_emitter`, and never calls the registry.
-- `run_tool` refuses a `plot_id` that isn't in `state["farm"]`.
-- `split_sets(248, 180)` returns two sets of 124.
+- `tools` returns an error result for an unconfirmed `change_emitter`, and never calls the registry.
+- `tools` refuses a `plot_id` that isn't in `state["farm"]`.
 
 These tests don't tell you whether the agent gives good answers. They tell you that its boundaries hold, whatever the model says.
