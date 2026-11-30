@@ -26,7 +26,7 @@ grower message ──▶ LLM ──▶ tool call? ── no ──▶ answer
                     ▲          │
                     │         yes
                     │          ▼
-                    └──── run the tool (registry, planner, RAG, ...)
+                    └──── run the tool (registry, planner, ...)
 ```
 
 That loop is the whole idea. An **agent** is a model that decides **which** steps to take, in **what order**, based on what the previous step returned. 
@@ -120,7 +120,7 @@ flowchart TD
     triage -- "sick plants,<br/>broken equipment" --> escalate["escalate<br/>open a case for the agronomist"]
     triage -- "everything else" --> agent{{"agent<br/>LLM decides the next step"}}
 
-    agent -- "read-only tool" --> tools["tools<br/>get_plan, search_knowledge,<br/>remember"]
+    agent -- "read-only tool" --> tools["tools<br/>get_plan, remember"]
     tools --> agent
     agent -- "change_emitter" --> approval[/"approval<br/>pause for the grower"/]
     approval -- "Confirm or Cancel" --> tools
@@ -164,9 +164,8 @@ load_farm   farm: {plots: [North block, East block], facts: ["crew leaves at 14:
 triage      route: "agent"
 agent       messages: + [assistant: call get_plan(North block)]
 tools       messages: + [tool result: {run_minutes: 248, ...}]
-agent       messages: + [assistant: call search_knowledge("max set length tomato loam")]
-tools       messages: + [tool result: bulletin 2026-03-01: "at most 3 hours"]
-agent       messages: + [assistant: "248 minutes, in two sets: morning and late afternoon ..."]
+agent       messages: + [assistant: "248 minutes, in two sets: morning and late afternoon
+                         (Bulletin 2026-03-01: at most 3 hours per set) ..."]
 (end)
 ```
 
@@ -179,10 +178,8 @@ After every node, a **checkpointer** saves the whole state under a `thread_id`. 
 
 ### Prepare
 
-1. **RAGFlow.** Start it again, as in the [RAGFlow tutorial](ragflow_intro.md). If you ran `down -v`, create the `agropilot-agronomy` dataset again. Upload the new note [`agropilot-escalation.md`](../agropilot-notes/agropilot-escalation.md) too.
-2. **RAGFlow API key.** Avatar > **API** > create a key. The dataset id is in the URL of the dataset page.
-3. **AgroPilot.** Run `registry-service` and `planner-service` (and `weather-service`, which the planner needs).
-4. **Bedrock API key.** The same one you used in RAGFlow.
+1. **AgroPilot.** Run `registry-service` and `planner-service` (and `weather-service`, which the planner needs).
+2. **Bedrock API key.** The same one you used in RAGFlow.
 
 In your AgroPilot repo:
 
@@ -193,8 +190,6 @@ uv init && uv add langgraph boto3 httpx
 export AWS_REGION=us-east-1
 export AWS_BEARER_TOKEN_BEDROCK=...      # Bedrock API key
 export MODEL_ID=amazon.nova-pro-v1:0
-export RAGFLOW_API_KEY=...
-export RAGFLOW_DATASET_ID=...
 ```
 
 ### The code
@@ -204,11 +199,10 @@ The whole agent is one file, `agent.py`. Read it top to bottom: tools, prompts, 
 Your registry's paths and field names may differ from these. Adapt them.
 
 ```python
-import json, os, re, uuid
+import json, os, re, uuid, operator
 from dataclasses import dataclass
 from datetime import date
 from typing import Annotated, TypedDict
-import operator
 
 import boto3, httpx
 from langgraph.graph import StateGraph, START, END
@@ -219,88 +213,56 @@ from langgraph.types import interrupt, Command
 
 REGISTRY = "http://127.0.0.1:8000"
 PLANNER = "http://127.0.0.1:8002"
-RAGFLOW = "http://127.0.0.1"
 MODEL_ID = os.environ["MODEL_ID"]
 bedrock = boto3.client("bedrock-runtime")
 
 
 # ============================ 1. Tools ============================
-# A tool is two things: a Python function that does the work,
-# and a description that the model reads to decide when to call it.
+# A tool = a Python function (what our code runs) + a spec (what the model reads).
+
+def tool_spec(name, description, **params):
+    """A Bedrock tool spec. Every parameter is a required string."""
+    return {"toolSpec": {
+        "name": name,
+        "description": description,
+        "inputSchema": {"json": {
+            "type": "object",
+            "properties": {p: {"type": "string", "description": d} for p, d in params.items()},
+            "required": list(params),
+        }},
+    }}
+
 
 def get_plan(plot_id):
     r = httpx.get(f"{PLANNER}/v1/plots/{plot_id}/plan", params={"days": 3}, timeout=10)
     return r.raise_for_status().json()
-
-GET_PLAN = {"toolSpec": {
-    "name": "get_plan",
-    "description": "The irrigation plan of one of the farm's plots, for the next 3 days: "
-                   "run_minutes, litres, and stale (true if the forecast behind it is old).",
-    "inputSchema": {"json": {
-        "type": "object",
-        "properties": {"plot_id": {"type": "string", "description": "A plot id from the farm's plot list"}},
-        "required": ["plot_id"],
-    }},
-}}
-
-
-def search_knowledge(question):
-    r = httpx.post(
-        f"{RAGFLOW}/api/v1/retrieval",
-        headers={"Authorization": f"Bearer {os.environ['RAGFLOW_API_KEY']}"},
-        json={"question": question, "dataset_ids": [os.environ["RAGFLOW_DATASET_ID"]],
-              "page_size": 4, "similarity_threshold": 0.2},
-        timeout=20,
-    )
-    chunks = r.raise_for_status().json()["data"]["chunks"]
-    return [{"document": c["document_keyword"], "text": c["content"]} for c in chunks]
-
-SEARCH_KNOWLEDGE = {"toolSpec": {
-    "name": "search_knowledge",
-    "description": "Search AgroPilot's company notes and bulletins, and the FAO-56 book.",
-    "inputSchema": {"json": {
-        "type": "object",
-        "properties": {"question": {"type": "string"}},
-        "required": ["question"],
-    }},
-}}
 
 
 def change_emitter(plot_id, emitter_id):
     r = httpx.patch(f"{REGISTRY}/v1/plots/{plot_id}", json={"emitter_id": emitter_id}, timeout=5)
     return r.raise_for_status().json()
 
-CHANGE_EMITTER = {"toolSpec": {
-    "name": "change_emitter",
-    "description": "Change the emitter of a plot in the registry. This changes every future plan.",
-    "inputSchema": {"json": {
-        "type": "object",
-        "properties": {"plot_id": {"type": "string"}, "emitter_id": {"type": "string"}},
-        "required": ["plot_id", "emitter_id"],
-    }},
-}}
-
 
 def remember(fact):
-    runtime = get_runtime()
+    runtime = get_runtime()          # the request's context (farm_id) and the store
     runtime.store.put(("farms", runtime.context.farm_id), str(uuid.uuid4()), {"fact": fact})
     return {"saved": True}
 
-REMEMBER = {"toolSpec": {
-    "name": "remember",
-    "description": "Save a lasting fact about this farm, for future conversations.",
-    "inputSchema": {"json": {
-        "type": "object",
-        "properties": {"fact": {"type": "string"}},
-        "required": ["fact"],
-    }},
-}}
 
-
-TOOLS = [GET_PLAN, SEARCH_KNOWLEDGE, CHANGE_EMITTER, REMEMBER]       # what the model sees
-FUNCTIONS = {"get_plan": get_plan, "search_knowledge": search_knowledge,
-             "change_emitter": change_emitter, "remember": remember}  # what our code runs
-RISKY = {"change_emitter"}                                             # needs the grower's OK
+TOOLS = [                                                    # what the model sees
+    tool_spec("get_plan",
+              "The irrigation plan of one plot for the next 3 days: "
+              "run_minutes, litres, and stale (true if the forecast is old).",
+              plot_id="A plot id from the farm's plot list"),
+    tool_spec("change_emitter",
+              "Change the emitter of a plot in the registry. This changes every future plan.",
+              plot_id="A plot id", emitter_id="The new emitter id"),
+    tool_spec("remember",
+              "Save a lasting fact about this farm, for future conversations.",
+              fact="The fact, in one sentence"),
+]
+FUNCTIONS = {"get_plan": get_plan, "change_emitter": change_emitter, "remember": remember}
+RISKY = {"change_emitter"}                                   # needs the grower's OK
 
 
 # ============================ 2. Prompts ============================
@@ -326,15 +288,20 @@ CLASSIFY = {"toolSpec": {
     }},
 }}
 
+COMPANY_NOTES = """- [Set length, 2025] One set runs at most 4 hours. If the plan is longer,
+  split it into two sets on the same day: morning and late afternoon.
+- [Bulletin, 2026-03-01] Tomato on loam: one set runs at most 3 hours, not 4.
+- [Emitters, 2025] Default emitter: dripnet-pc-1.0. On clay loam it clogged,
+  so clay loam uses dripnet-pc-1.6."""
+
 SYSTEM_PROMPT = """You are the AgroPilot field assistant. You help the growers of one farm
 run their irrigation. Growers read you on a phone, in the field.
 
 Plans
 - How much to water comes only from get_plan. Never estimate or change it yourself.
 
-Company knowledge
-- Company rules are found only with search_knowledge. When two notes disagree,
-  the later dated one wins. Name the note you used.
+Company notes
+- When two notes disagree, the later dated one wins. Name the note you used.
 
 Changes
 - change_emitter changes every future plan. Call it only when the grower says
@@ -348,6 +315,8 @@ Style
 - At most 5 short lines. Start with what to do today.
 
 Today is {today}.
+Company notes:
+{notes}
 The farm's plots:
 {plots}
 What you know about this farm:
@@ -407,9 +376,10 @@ def agent(state: State):
     plots = "\n".join(f"- {p['name']} (id {p['id']}): {p['crop_id']} on {p['soil_id']}, "
                       f"emitter {p['emitter_id']}" for p in state["farm"]["plots"])
     facts = "\n".join(f"- {f}" for f in state["farm"]["facts"]) or "(nothing yet)"
+    prompt = SYSTEM_PROMPT.format(today=date.today(), notes=COMPANY_NOTES, plots=plots, facts=facts)
     response = bedrock.converse(
         modelId=MODEL_ID,
-        system=[{"text": SYSTEM_PROMPT.format(today=date.today(), plots=plots, facts=facts)}],
+        system=[{"text": prompt}],
         messages=state["messages"],
         toolConfig={"tools": TOOLS},
         inferenceConfig={"temperature": 0, "maxTokens": 1000},
@@ -471,12 +441,12 @@ builder.add_node(agent)
 builder.add_node(approval)
 builder.add_node(tools)
 
-builder.add_edge(START, "load_farm")                                        # rule 1
+builder.add_edge(START, "load_farm")                                           # rule 1
 builder.add_edge("load_farm", "triage")
-builder.add_conditional_edges("triage", after_triage, ["escalate", "agent"])  # rule 2
+builder.add_conditional_edges("triage", after_triage, ["escalate", "agent"])     # rule 2
 builder.add_edge("escalate", END)
 builder.add_conditional_edges("agent", after_agent, ["approval", "tools", END])  # rule 3
-builder.add_edge("approval", "tools")                                       # rule 4
+builder.add_edge("approval", "tools")                                          # rule 4
 builder.add_edge("tools", "agent")
 
 graph = builder.compile(checkpointer=InMemorySaver(), store=InMemoryStore())
@@ -513,18 +483,20 @@ if __name__ == "__main__":
 
 ### 1. Tools
 
-Look at `get_plan` and `GET_PLAN`. That pair is what a tool is:
+Look at the `get_plan` function and its `tool_spec("get_plan", ...)` in `TOOLS`. That pair is what a tool is:
 
 - **The function** is plain Python. Here it calls the planner you built in P2. Nothing in it is AI.
 - **The spec** is all the model ever sees: a `name`, a `description`, and an `inputSchema` (JSON Schema) for the arguments. The model never sees your code. It picks a tool by reading the description, so the description is a prompt too. A vague description means the tool is called at the wrong time, or not at all.
 
-`TOOLS` is what we send to the model. `FUNCTIONS` maps each name to the function our code runs when the model asks for it.
+`tool_spec()` is a small helper that builds the spec in Bedrock's format, so each tool takes a few lines instead of a block of JSON. `TOOLS` is what we send to the model. `FUNCTIONS` maps each name to the function our code runs when the model asks for it.
 
 Notice what's **not** an argument of any tool: `farm_id`. The model never chooses which farm it works on. `remember` reads it from the `Context` that came with the request (`get_runtime()` gives a tool access to it).
 
 ### 2. Prompts
 
-Two nodes call the LLM, so there are two prompts. `TRIAGE_PROMPT` is short and narrow: it only classifies. `SYSTEM_PROMPT` drives the agent, and gets the farm's plots and facts from the state on every call. Every line in it is there because without it, something went wrong. You'll remove some of them in an exercise and watch.
+Two nodes call the LLM, so there are two prompts. `TRIAGE_PROMPT` is short and narrow: it only classifies. `SYSTEM_PROMPT` drives the agent, and gets the farm's plots and facts from the state on every call.
+
+The company rules are in `COMPANY_NOTES`, pasted straight into the prompt. There are only three notes, so they fit easily. When a company has hundreds of notes, they no longer fit, and you'd give the agent a search tool over RAGFlow instead. The rest of the graph stays the same. Every line in it is there because without it, something went wrong. You'll remove some of them in an exercise and watch.
 
 ### 3. State
 
@@ -549,7 +521,7 @@ The two edge functions, `after_triage` and `after_agent`, are where the business
 
 Run `uv run agent.py` and go through the grower's morning:
 
-1. **"How long do I water North block today?"** Watch the `[tool]` lines: `get_plan`, then `search_knowledge`. There's no "find the plot" tool: the agent already knows the plots, because `load_farm` put them in the state. Did it find the bulletin and use 3 hours, not 4? Does the answer name the note?
+1. **"How long do I water North block today?"** Watch the `[tool]` lines: only `get_plan`. There's no "find the plot" tool: the agent already knows the plots, because `load_farm` put them in the state. The company notes are in the prompt: did it pick the bulletin and use 3 hours, not 4? Does the answer name the note?
 2. **"My crew leaves at 14:00 every day."** Did it call `remember`?
 3. Type **`new`**. That's a new conversation: the messages are gone (short-term memory belongs to a thread), but the facts stay (long-term memory belongs to the farm). Ask **"Can we run North block's second set in the late afternoon?"**. Does it remember the crew?
 4. **"We replaced the emitters on East block with dripnet-pc-1.0."** The graph stops and asks you to confirm. Before you answer, did it warn you about the clay-loam note? Answer `no`, then ask again and answer `yes`, and check the registry.
@@ -567,7 +539,7 @@ Remove one line from the prompts at a time, run the same 6 messages, and write d
 - In `SYSTEM_PROMPT`: "When two notes disagree, the later dated one wins."
 - In `SYSTEM_PROMPT`: "Never estimate or change it yourself." Then also ask: *"It rained 10 mm last night. How much less should I water today?"*
 - In `TRIAGE_PROMPT`: "or wants to water far from the plan". Then ask: *"Can I skip watering North block for the whole week?"*
-- In `GET_PLAN`: replace the description with `"Get a plan."`. Does the agent still call it when it should?
+- In `TOOLS`: replace the description of `get_plan` with `"Get a plan."`. Does the agent still call it when it should?
 
 Run each one 3 times. Is the result the same every time? Keep your table. In the Langfuse tutorial you'll turn it into a dataset and score prompts automatically.
 
@@ -575,7 +547,7 @@ Run each one 3 times. Is the result the same every time? Keep your table. In the
 
 The prompt *asks* the agent to name the note it used. Make it a rule.
 
-Add a `check_sources` node between `agent` and `END`. If `search_knowledge` was called in this turn, the final answer must name at least one of the documents it returned. If it doesn't, the node adds a message for the agent ("Name the note you used.") and sends the graph back to `agent`. After 2 failed attempts, the grower gets the answer as is, and the case is logged for review.
+Add a `check_sources` node between `agent` and `END`. If `get_plan` was called in this turn, the final answer must name at least one of the company notes (`Set length`, `Bulletin`, `Emitters`). If it doesn't, the node adds a message for the agent ("Name the note you used.") and sends the graph back to `agent`. After 2 failed attempts, the grower gets the answer as is, and the case is logged for review.
 
 Draw the new graph first. Which fields does the state need now?
 
@@ -586,7 +558,7 @@ Make the agent a service of AgroPilot, like the others: `services/agent-service`
 - **FR-A.1** `POST /v1/chat` with `{"thread_id", "message"}` returns `{"reply"}`, or `{"pending": {"tool", "input"}}` when the graph waits for a confirmation.
 - **FR-A.2** `POST /v1/chat/{thread_id}/resume` with `{"approved": true|false}` continues the paused conversation.
 - **FR-A.3** The farm comes from an `X-Farm-Id` header, set by the frontend, never from the message. (Real login comes later.)
-- **FR-A.4** When Bedrock, RAGFlow or the registry is down: `503`, `code`: `UPSTREAM_UNAVAILABLE`, and the `detail` says which.
+- **FR-A.4** When Bedrock, the planner or the registry is down: `503`, `code`: `UPSTREAM_UNAVAILABLE`, and the `detail` says which.
 - **FR-A.5** Conversations and farm facts survive a restart of the service: PostgreSQL checkpointer and store.
 - **FR-A.6** The frontend has a chat on the plot page. A pending action shows **Confirm** and **Cancel** buttons, not a text question.
 
