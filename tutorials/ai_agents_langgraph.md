@@ -100,14 +100,16 @@ In the agent loop you know, the model decides everything: what to do first, what
 - **Edges** say which node runs next. A **conditional edge** is a function that looks at the data and picks the next node. That's how the graph branches.
 - **State** is the data that flows through the graph. Every node reads it, and returns only the fields it changed. LangGraph merges them in.
 
-We'll build the field assistant in four steps. Each step starts from a business rule, adds a few nodes or tools, and grows the state:
+We'll build the field assistant in four steps. Each step starts from a business rule, and grows the graph and the state:
 
 | Step | The grower can... | Added to the graph | Added to the state |
 |---|---|---|---|
-| 1 | ask about the plan | `load_farm`, `agent`, `tools` | `messages`, `farm` |
-| 2 | change an emitter, after confirming | `approval` (human in the loop) | `approvals` |
-| 3 | adjust a plot's plan from now on | a long-term memory store | (nothing: it's in the store) |
+| 1 | ask about the plan | `load_farm`, `agent`, `tools` | `messages`, `plots` |
+| 2 | change an emitter, after confirming | `approval` (human in the loop) | `approved` |
+| 3 | adjust a plot's plan from now on | long-term memory | (nothing) |
 | 4 | report sick plants and broken equipment | `triage`, `escalate` | `route`, `urgency`, `reason` |
+
+The code is for learning, not for production: no error handling, no timeouts, no login. The farm is a constant.
 
 > [!NOTE]
 > LangGraph is made by the LangChain team, but it doesn't need LangChain. Our nodes call Bedrock directly with `boto3`, and our messages are plain dicts in Bedrock's format. (`pip` still installs `langchain-core` as a dependency. We don't use it.)
@@ -125,14 +127,13 @@ uv init && uv add langgraph boto3 httpx
 
 export AWS_REGION=us-east-1
 export AWS_BEARER_TOKEN_BEDROCK=...      # Bedrock API key
-export MODEL_ID=amazon.nova-pro-v1:0
 ```
 
 The whole agent is one file, `agent.py`. Your registry's paths and field names may differ from the ones below. Adapt them.
 
 ## Step 1: An agent that reads the plan
 
-The business rule: **no answer makes sense without the farm.** Which plots the grower has, which crop, which emitter. So **every** message first goes through `load_farm`, plain code that reads the registry. The model can't skip it, because it's an edge, not a sentence in a prompt.
+The business rule: **no answer makes sense without the farm.** So **every** message first goes through `load_farm`, plain code that reads the farm's plots from the registry. The model can't skip it, because it's an edge, not a sentence in a prompt.
 
 After that the model is free: it calls `get_plan` as many times as it needs, and answers.
 
@@ -157,7 +158,7 @@ Grey nodes are plain code, and blue nodes call the LLM.
 | Field | What it holds | Written by | Read by |
 |---|---|---|---|
 | `messages` | The conversation | the grower, `agent`, `tools` | `agent`, `tools` |
-| `farm` | The farm's plots | `load_farm` | `agent` (in the prompt), `tools` (which plots are allowed) |
+| `plots` | The farm's plots | `load_farm` | `agent` (in the prompt), `tools` (which plots are allowed) |
 
 Follow the state through one question, *"How long do I water North block today?"*:
 
@@ -165,7 +166,7 @@ Follow the state through one question, *"How long do I water North block today?"
 node        what it adds to the state
 ---------   ----------------------------------------------------------------
 (start)     messages: [grower: "How long do I water North block today?"]
-load_farm   farm: {plots: [North block, East block]}
+load_farm   plots: [North block, East block]
 agent       messages: + [assistant: call get_plan(North block)]
 tools       messages: + [tool result: {run_minutes: 248, ...}]
 agent       messages: + [assistant: "Water North block 248 minutes today ..."]
@@ -175,91 +176,71 @@ agent       messages: + [assistant: "Water North block 248 minutes today ..."]
 ### The code
 
 ```python
-import json, os, re, uuid, operator
-from dataclasses import dataclass
-from datetime import date
+import operator
 from typing import Annotated, TypedDict
 
 import boto3, httpx
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.runtime import Runtime
 
 REGISTRY = "http://127.0.0.1:8000"
 PLANNER = "http://127.0.0.1:8002"
-MODEL_ID = os.environ["MODEL_ID"]
+FARM_ID = "b7e2c0a0-3c1d-4f0a-9a11-0c5d2e6f1001"   # the grower's farm (Demo cooperative)
+MODEL_ID = "amazon.nova-pro-v1:0"
 bedrock = boto3.client("bedrock-runtime")
 
 
-# ============================ 1. Tools ============================
-# A tool is two things: a Python function that does the work,
-# and a JSON spec that the model reads to decide when to call it.
+# ============================ Tools ============================
 
 def get_plan(plot_id):
-    r = httpx.get(f"{PLANNER}/v1/plots/{plot_id}/plan", params={"days": 3}, timeout=10)
-    return r.raise_for_status().json()
-
-GET_PLAN = {"toolSpec": {
-    "name": "get_plan",
-    "description": "The irrigation plan of one of the farm's plots, for the next 3 days: "
-                   "run_minutes, litres, and stale (true if the forecast behind it is old).",
-    "inputSchema": {"json": {
-        "type": "object",
-        "properties": {"plot_id": {"type": "string", "description": "A plot id from the farm's plot list"}},
-        "required": ["plot_id"],
-    }},
-}}
+    return httpx.get(f"{PLANNER}/v1/plots/{plot_id}/plan", params={"days": 3}).json()
 
 
-TOOLS = [GET_PLAN]                       # what the model sees
 FUNCTIONS = {"get_plan": get_plan}       # what our code runs
 
+TOOLS = [                                # what the model sees
+    {"toolSpec": {
+        "name": "get_plan",
+        "description": "The irrigation plan of a plot for the next 3 days: run_minutes and litres per day.",
+        "inputSchema": {"json": {
+            "type": "object",
+            "properties": {"plot_id": {"type": "string"}},
+            "required": ["plot_id"],
+        }},
+    }},
+]
 
-# ============================ 2. Prompt ============================
 
-SYSTEM_PROMPT = """You are the AgroPilot field assistant. You help the growers of one farm
-run their irrigation. Growers read you on a phone, in the field.
+# ============================ Prompt ============================
 
-Plans
+SYSTEM_PROMPT = """You are the AgroPilot field assistant. Growers read you on a phone, in the field.
 - How much to water comes only from get_plan. Never estimate or change it yourself.
+- At most 5 short lines.
 
-Style
-- At most 5 short lines. Start with what to do today.
-
-Today is {today}.
 The farm's plots:
 {plots}"""
 
 
-# ============================ 3. State ============================
+# ============================ State ============================
 
 class State(TypedDict):
     messages: Annotated[list, operator.add]   # the conversation. New messages are appended
-    farm: dict                                # the farm's plots, from load_farm
+    plots: list                               # the farm's plots, from load_farm
 
 
-@dataclass
-class Context:          # comes with every request. The model can't change it
-    farm_id: str
+# ============================ Nodes ============================
 
-
-# ============================ 4. Nodes ============================
-
-def load_farm(state: State, runtime: Runtime[Context]):
-    farm_id = runtime.context.farm_id
-    plots = httpx.get(f"{REGISTRY}/v1/plots", timeout=5).raise_for_status().json()
-    return {"farm": {"plots": [p for p in plots if p["farm_id"] == farm_id]}}
+def load_farm(state: State):
+    plots = httpx.get(f"{REGISTRY}/v1/plots").json()
+    return {"plots": [p for p in plots if p["farm_id"] == FARM_ID]}
 
 
 def agent(state: State):
-    plots = "\n".join(f"- {p['name']} (id {p['id']}): {p['crop_id']} on {p['soil_id']}, "
-                      f"emitter {p['emitter_id']}" for p in state["farm"]["plots"])
     response = bedrock.converse(
         modelId=MODEL_ID,
-        system=[{"text": SYSTEM_PROMPT.format(today=date.today(), plots=plots)}],
+        system=[{"text": SYSTEM_PROMPT.format(plots=state["plots"])}],
         messages=state["messages"],
         toolConfig={"tools": TOOLS},
-        inferenceConfig={"temperature": 0, "maxTokens": 1000},
     )
     return {"messages": [response["output"]["message"]]}
 
@@ -269,30 +250,25 @@ def tool_calls(message):
 
 
 def tools(state: State):
-    allowed_plots = {p["id"] for p in state["farm"]["plots"]}
+    farm_plots = [p["id"] for p in state["plots"]]
     results = []
     for call in tool_calls(state["messages"][-1]):
-        print(f"  [tool] {call['name']}({call['input']})")
-        plot_id = call["input"].get("plot_id")
-        if plot_id and plot_id not in allowed_plots:
+        print(f"  [tool] {call['name']} {call['input']}")
+        if call["input"]["plot_id"] not in farm_plots:
             output = {"error": "This plot is not on the grower's farm."}
         else:
-            try:
-                output = FUNCTIONS[call["name"]](**call["input"])
-            except Exception as e:
-                output = {"error": str(e)}
-        results.append({"toolResult": {"toolUseId": call["toolUseId"],
-                                       "content": [{"text": json.dumps(output)}]}})
+            output = FUNCTIONS[call["name"]](**call["input"])
+        results.append({"toolResult": {"toolUseId": call["toolUseId"], "content": [{"json": output}]}})
     return {"messages": [{"role": "user", "content": results}]}
 
 
-# ============================ 5. Graph ============================
+# ============================ Graph ============================
 
 def after_agent(state: State):
     return "tools" if tool_calls(state["messages"][-1]) else END
 
 
-builder = StateGraph(State, context_schema=Context)
+builder = StateGraph(State)
 builder.add_node(load_farm)
 builder.add_node(agent)
 builder.add_node(tools)
@@ -305,56 +281,46 @@ builder.add_edge("tools", "agent")
 graph = builder.compile(checkpointer=InMemorySaver())
 
 
-# ============================ 6. Chat ============================
+# ============================ Chat ============================
 
-def text_of(message):
-    text = " ".join(b["text"] for b in message["content"] if "text" in b)
-    return re.sub(r"<thinking>.*?</thinking>", "", text, flags=re.S).strip()
-
-
-def chat(farm_id):
-    ctx = Context(farm_id=farm_id)
-    thread_id = str(uuid.uuid4())
-    while (text := input("grower> ")) != "exit":
-        if text == "new":                       # a new conversation, same farm
-            thread_id = str(uuid.uuid4())
-            continue
-        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 20}
-        result = graph.invoke({"messages": [{"role": "user", "content": [{"text": text}]}]},
-                              config, context=ctx)
-        print("agent>", text_of(result["messages"][-1]))
-
-
-if __name__ == "__main__":
-    chat(farm_id="b7e2c0a0-3c1d-4f0a-9a11-0c5d2e6f1001")   # Demo cooperative
+thread = 1
+while (text := input("grower> ")) != "exit":
+    if text == "new":                    # start a new conversation
+        thread += 1
+        continue
+    config = {"configurable": {"thread_id": str(thread)}}
+    result = graph.invoke({"messages": [{"role": "user", "content": [{"text": text}]}]}, config)
+    print("agent>", result["messages"][-1]["content"][0]["text"])
 ```
 
-**Tools.** Look at `get_plan` and `GET_PLAN`. That pair is what a tool is:
+**Tools.** A tool is two things:
 
-- **The function** is plain Python. Here it calls the planner you built in P2. Nothing in it is AI.
-- **The spec** is all the model ever sees: a `name`, a `description`, and an `inputSchema` (JSON Schema) for the arguments. The model never sees your code. It picks a tool by reading the description, so the description is a prompt too. A vague description means the tool is called at the wrong time, or not at all.
+- **A function** that our code runs. `get_plan` is plain Python that calls the planner you built in P2. Nothing in it is AI.
+- **A JSON description** in `TOOLS`, which is all the model ever sees: a `name`, a `description`, and an `inputSchema` for the arguments. The model never sees your code. It picks a tool by reading the description, so the description is a prompt too.
 
-`TOOLS` is what we send to the model. `FUNCTIONS` maps each name to the function our code runs when the model asks for it.
+The model answers with "call `get_plan` with `plot_id=...`". `FUNCTIONS` turns that name into the function we run.
 
-**Prompt.** `SYSTEM_PROMPT` gets today's date and the farm's plots from the state on every call. That's why there's no "find the plot" tool: the agent already knows the plots. Every line in the prompt is there because without it, something went wrong. You'll remove some of them in an exercise and watch.
+**Prompt.** `SYSTEM_PROMPT` gets the farm's plots from the state on every call. That's why there's no "find the plot" tool: the agent already knows the plots.
 
-**State and context.** `messages` is `Annotated[list, operator.add]`: when a node returns `{"messages": [x]}`, LangGraph **appends** `x` instead of replacing the list. `Context` is not part of the state. It's per-request data from our backend (who is logged in), and no node can change it. Notice that `farm_id` isn't an argument of any tool: the model never chooses which farm it works on.
+**State.** `messages` is `Annotated[list, operator.add]`: when a node returns `{"messages": [x]}`, LangGraph **appends** `x` instead of replacing the list. Every other field is simply replaced.
 
 **Nodes.**
 
-- **`load_farm`** is plain code. It fills `farm` from the registry, before any LLM runs.
-- **`agent`** calls the model with the conversation and the tools. It returns the model's message: either text (the final answer) or `toolUse` blocks (a request to run tools).
-- **`tools`** runs the tools the model asked for, and sends the results back as a `user` message with `toolResult` blocks (Bedrock's format), matched by `toolUseId`. Before it runs anything, it checks that the plot belongs to this farm. A failing tool doesn't crash the agent: the error goes back to the model, which decides what to do.
+- **`load_farm`** is plain code. It fills `plots`, before any LLM runs.
+- **`agent`** calls the model with the conversation and the tools. The model answers with text (the final answer), or with `toolUse` blocks (a request to run tools).
+- **`tools`** runs the requested tools, and sends the results back to the model as a `user` message with `toolResult` blocks. Before it runs anything, it checks that the plot belongs to this farm.
 
-**Graph.** `after_agent` is a conditional edge: tool calls go to `tools`, text goes to `END`. `recursion_limit` (in `chat`) caps the number of steps in one turn, so a confused model can't loop (and bill you) forever.
+Notice that `FARM_ID` isn't an argument of any tool. The model never chooses which farm it works on.
 
-**Short-term memory.** After every node, the **checkpointer** saves the whole state under a `thread_id`. The grower's next message in the same conversation starts from the same `messages`.
+**Graph.** `after_agent` is a conditional edge: tool calls go to `tools`, text goes to `END`.
+
+**Short-term memory.** After every node, the **checkpointer** (`InMemorySaver`) saves the state under a `thread_id`. The grower's next message with the same `thread_id` continues from the same `messages`.
 
 ### Run it
 
 Run `uv run agent.py`:
 
-1. **"How long do I water North block today?"** Watch the `[tool]` line. Does the answer give the plan's minutes, and start with what to do today?
+1. **"How long do I water North block today?"** Watch the `[tool]` line. Does the answer give the plan's minutes?
 2. **"And tomorrow?"** No plot in the question, yet it knows: the earlier messages are in the state.
 3. Type **`new`** (a new `thread_id`), and ask **"And tomorrow?"** again. The conversation is gone.
 4. **"What's the plan for West block?"** West block belongs to another farm. The agent doesn't even know it exists. And if it guesses an id, which line of code stops it?
@@ -363,16 +329,16 @@ Run `uv run agent.py`:
 
 *"We replaced the emitters on East block."* The registry is now wrong, and every future plan with it. The agent should fix it, but the business rule is: **nothing changes the registry without the grower.**
 
-A sentence in the prompt ("ask before you change anything") is a request. We want a rule. So when the agent calls `change_emitter`, the graph goes through a new node, `approval`, which **pauses** the whole graph until the grower taps Confirm or Cancel.
+A sentence in the prompt ("ask before you change anything") is a request. We want a rule. So when the agent calls `change_emitter`, the graph goes through a new node, `approval`, which **pauses** the graph until the grower answers.
 
 ```mermaid
 flowchart TD
     msg([Grower message]) --> load_farm["load_farm<br/>the farm's plots"]
     load_farm --> agent{{"agent<br/>LLM decides the next step"}}
-    agent -- "read-only tool" --> tools["tools<br/>get_plan, change_emitter"]
+    agent -- "get_plan" --> tools["tools<br/>get_plan, change_emitter"]
     tools --> agent
     agent -- "change_emitter" --> approval[/"approval<br/>pause for the grower"/]
-    approval -- "Confirm or Cancel" --> tools
+    approval -- "yes or no" --> tools
     agent -- "final answer" --> reply([Reply to the grower])
 
     classDef code fill:#eceff1,stroke:#607d8b
@@ -387,84 +353,81 @@ Orange waits for a human.
 
 ### The state
 
-One new field:
-
 | Field | What it holds | Written by | Read by |
 |---|---|---|---|
-| `approvals` | Which risky tool calls the grower confirmed | `approval` | `tools` |
+| `approved` | **NEW.** Did the grower say yes? | `approval` | `tools` |
 
 ### The code
 
-Add the import, the tool, and the list of risky tools:
+Add the import, the function, and the list of risky tools:
 
 ```python
 from langgraph.types import interrupt, Command
 
 
 def change_emitter(plot_id, emitter_id):
-    r = httpx.patch(f"{REGISTRY}/v1/plots/{plot_id}", json={"emitter_id": emitter_id}, timeout=5)
-    return r.raise_for_status().json()
-
-CHANGE_EMITTER = {"toolSpec": {
-    "name": "change_emitter",
-    "description": "Change the emitter of a plot in the registry. This changes every future plan.",
-    "inputSchema": {"json": {
-        "type": "object",
-        "properties": {"plot_id": {"type": "string"}, "emitter_id": {"type": "string"}},
-        "required": ["plot_id", "emitter_id"],
-    }},
-}}
+    return httpx.patch(f"{REGISTRY}/v1/plots/{plot_id}", json={"emitter_id": emitter_id}).json()
 
 
-TOOLS = [GET_PLAN, CHANGE_EMITTER]
 FUNCTIONS = {"get_plan": get_plan, "change_emitter": change_emitter}
-RISKY = {"change_emitter"}                     # needs the grower's OK
+RISKY = {"change_emitter"}               # needs the grower's OK
 ```
 
-Add to `SYSTEM_PROMPT`, before `Style`:
-
-```text
-Changes
-- change_emitter changes every future plan. Call it only when the grower says
-  the hardware in the field changed.
-```
-
-Add the field to `State`:
+Add to `TOOLS`:
 
 ```python
-    approvals: dict                           # tool call id -> confirmed?, from approval
+    {"toolSpec": {
+        "name": "change_emitter",
+        "description": "Change the emitter of a plot in the registry. This changes every future plan.",
+        "inputSchema": {"json": {
+            "type": "object",
+            "properties": {"plot_id": {"type": "string"}, "emitter_id": {"type": "string"}},
+            "required": ["plot_id", "emitter_id"],
+        }},
+    }},
 ```
 
-Add the `approval` node, and one check to `tools`:
+Add to `SYSTEM_PROMPT`:
+
+```text
+- Call change_emitter only when the grower says the hardware in the field changed.
+```
+
+Add to `State`:
+
+```python
+    approved: bool                            # did the grower confirm? from approval
+```
+
+Add the `approval` node, and one check in `tools`:
 
 ```python
 def approval(state: State):
-    approvals = {}
-    for call in tool_calls(state["messages"][-1]):
-        if call["name"] in RISKY:
-            answer = interrupt({"tool": call["name"], "input": call["input"]})   # pause here
-            approvals[call["toolUseId"]] = answer == "yes"
-    return {"approvals": approvals}
+    risky = [{c["name"]: c["input"]} for c in tool_calls(state["messages"][-1]) if c["name"] in RISKY]
+    answer = interrupt(risky)                # pause until the grower answers
+    return {"approved": answer == "yes"}
 
 
 def tools(state: State):
-    ...
-        if plot_id and plot_id not in allowed_plots:
+        ...
+        if call["input"]["plot_id"] not in farm_plots:
             output = {"error": "This plot is not on the grower's farm."}
-        elif call["name"] in RISKY and not state.get("approvals", {}).get(call["toolUseId"]):   # NEW
-            output = {"error": "The grower did not confirm this. Do not try again."}            # NEW
+        elif call["name"] in RISKY and not state["approved"]:                   # NEW
+            output = {"error": "The grower did not confirm. Do not try again."}  # NEW
         else:
-    ...
+        ...
 ```
 
-Route risky calls to `approval`, and wire it into the graph:
+Send risky calls to `approval`, and add it to the graph:
 
 ```python
 def after_agent(state: State):
     calls = tool_calls(state["messages"][-1])
     if not calls:
         return END
-    return "approval" if any(c["name"] in RISKY for c in calls) else "tools"
+    if any(c["name"] in RISKY for c in calls):
+        return "approval"
+    return "tools"
 
 
 builder.add_node(approval)                                                       # NEW
@@ -472,20 +435,17 @@ builder.add_conditional_edges("agent", after_agent, ["approval", "tools", END]) 
 builder.add_edge("approval", "tools")                                            # NEW
 ```
 
-And in `chat`, after `graph.invoke(...)`, ask the grower while the graph is paused:
+In the chat loop, after `graph.invoke(...)`, ask the grower as long as the graph is paused:
 
 ```python
-        while "__interrupt__" in result:        # the graph is paused, waiting for the grower
-            ask = result["__interrupt__"][0].value
-            answer = input(f"  CONFIRM {ask['tool']} {ask['input']}? (yes/no) ")
-            result = graph.invoke(Command(resume=answer), config, context=ctx)
+    while "__interrupt__" in result:     # the graph is paused, waiting for the grower
+        answer = input(f"  CONFIRM {result['__interrupt__'][0].value}? (yes/no) ")
+        result = graph.invoke(Command(resume=answer), config)
 ```
 
-**How the pause works.** `interrupt()` stops the graph in the middle of `approval`. The checkpointer saves the state, and `graph.invoke` returns to the caller with `__interrupt__`. Nothing waits in memory: the grower can answer an hour later, from another device. `Command(resume=answer)` continues from the same line, and `interrupt()` returns the answer.
+**How the pause works.** `interrupt()` stops the graph in the middle of `approval`. The checkpointer saves the state, and `graph.invoke` returns with `__interrupt__`. Nothing is left running: the grower can answer an hour later. `Command(resume=answer)` continues from the same line, and `interrupt()` returns the answer.
 
-This is why we need the checkpointer even if we don't care about the conversation: without a saved state, there's nothing to resume.
-
-Notice the check in `tools` too. Even if a bug, or a clever grower message, sends a `change_emitter` call straight to `tools`, it won't run without a `yes` in `approvals`.
+That's another job of the checkpointer: without a saved state, there's nothing to continue.
 
 ### Run it
 
@@ -495,26 +455,26 @@ Notice the check in `tools` too. Even if a bug, or a clever grower message, send
 
 ## Step 3: Adjusting the plan, with long-term memory
 
-*"The sandy corner of North block always dries out first. Give it 15% more."* This isn't a fact the registry has a field for, and it isn't about today. It must hold for **every future plan** of North block, in every future conversation.
+*"The sandy corner of North block always dries out first. Give it 15% more."* This isn't about today. It must hold for **every future plan** of North block, in every future conversation.
 
-The checkpointer can't do it: its memory belongs to one `thread_id`, and type `new` and it's gone. We need **long-term memory**: a **store** that belongs to the farm, not to the conversation.
+The checkpointer can't do it: its memory belongs to one `thread_id`. Type `new`, and it's gone. We need **long-term memory**: memory that belongs to the farm, not to the conversation.
 
 Two business rules:
 
 1. **The model never computes irrigation numbers.** It doesn't add 15% in its head. It saves the adjustment, and **code** applies it inside `get_plan`.
-2. **An adjustment changes every future plan, so it's risky.** It goes through `approval`, like `change_emitter`. And more than 30% isn't a tweak: it's a question for an agronomist.
+2. **An adjustment changes every future plan, so it's risky.** It goes through `approval`. And more than 30% isn't a tweak: it's a question for an agronomist.
 
-The graph doesn't get a new node. The store sits next to it, and tools read and write it:
+The graph doesn't get a new node. The memory sits next to it:
 
 ```mermaid
 flowchart TD
     msg([Grower message]) --> load_farm["load_farm<br/>the farm's plots"]
     load_farm --> agent{{"agent<br/>LLM decides the next step"}}
-    agent -- "read-only tool" --> tools["tools<br/>get_plan, change_emitter,<br/>adjust_plan"]
+    agent -- "get_plan" --> tools["tools<br/>get_plan, change_emitter,<br/>adjust_plan"]
     tools --> agent
     agent -- "change_emitter,<br/>adjust_plan" --> approval[/"approval<br/>pause for the grower"/]
-    approval -- "Confirm or Cancel" --> tools
-    tools <-. "adjust_plan writes,<br/>get_plan reads" .-> store[("Store<br/>adjustments per farm<br/>(long-term)")]
+    approval -- "yes or no" --> tools
+    tools <-. "adjust_plan writes,<br/>get_plan reads" .-> memory[("ADJUSTMENTS<br/>(long-term)")]
     agent -- "final answer" --> reply([Reply to the grower])
 
     classDef code fill:#eceff1,stroke:#607d8b
@@ -530,92 +490,72 @@ flowchart TD
 | | Short-term | Long-term |
 |---|---|---|
 | What | The conversation | Facts that outlive a conversation |
-| Where | The checkpointer, under a `thread_id` | The store, under a namespace: `("adjustments", farm_id)` |
+| Where | The checkpointer, per `thread_id` | `ADJUSTMENTS`, outside the graph |
 | Who writes it | LangGraph, after every node | Our code, when we decide (`adjust_plan`) |
 | Example | "And tomorrow?" knows which plot | North block gets +15%, today and next month |
 
-The state doesn't change in this step. The adjustments live in the store, not in the state.
+The state doesn't change in this step: the adjustments aren't in the state.
 
 ### The code
 
-Add the imports:
+Add the memory and the function, and replace `get_plan`:
 
 ```python
-from langgraph.store.memory import InMemoryStore
-from langgraph.runtime import Runtime, get_runtime
-```
+ADJUSTMENTS = {}                         # plot_id -> percent. Long-term memory
 
-Add the tool. It writes to the store, under this farm's namespace, with the plot as the key. A second adjustment of the same plot replaces the first:
+def get_plan(plot_id):
+    plan = httpx.get(f"{PLANNER}/v1/plots/{plot_id}/plan", params={"days": 3}).json()
+    factor = 1 + ADJUSTMENTS.get(plot_id, 0) / 100                # NEW
+    for day in plan["days"]:             # adapt to your plan's JSON
+        day["run_minutes"] = round(day["run_minutes"] * factor)    # NEW
+        day["litres"] = round(day["litres"] * factor)              # NEW
+    plan["adjustment_percent"] = ADJUSTMENTS.get(plot_id, 0)       # NEW: so the agent can explain
+    return plan
 
-```python
-def adjust_plan(plot_id, percent, reason):
+
+def adjust_plan(plot_id, percent):
     if abs(percent) > 30:
         return {"error": "More than 30% needs an agronomist."}
-    runtime = get_runtime()
-    runtime.store.put(("adjustments", runtime.context.farm_id), plot_id,
-                      {"percent": percent, "reason": reason, "since": str(date.today())})
+    ADJUSTMENTS[plot_id] = percent
     return {"saved": True}
 
-ADJUST_PLAN = {"toolSpec": {
-    "name": "adjust_plan",
-    "description": "Water a plot more or less than the plan, from now on. "
-                   "Applies to every future plan of the plot. 0 removes the adjustment.",
-    "inputSchema": {"json": {
-        "type": "object",
-        "properties": {
-            "plot_id": {"type": "string"},
-            "percent": {"type": "number", "description": "15 for 15% more, -10 for 10% less"},
-            "reason": {"type": "string", "description": "Why, in the grower's words"},
-        },
-        "required": ["plot_id", "percent", "reason"],
-    }},
-}}
 
-
-TOOLS = [GET_PLAN, CHANGE_EMITTER, ADJUST_PLAN]
-FUNCTIONS = {"get_plan": get_plan, "change_emitter": change_emitter, "adjust_plan": adjust_plan}
-RISKY = {"change_emitter", "adjust_plan"}     # CHANGED: one word, and it needs approval
+FUNCTIONS = {"get_plan": get_plan, "change_emitter": change_emitter,
+             "adjust_plan": adjust_plan}
+RISKY = {"change_emitter", "adjust_plan"}                # CHANGED: now it needs approval too
 ```
 
-`get_plan` reads the store and applies the adjustment. This is the only place the numbers change, and it's code:
+Add to `TOOLS`:
 
 ```python
-def get_plan(plot_id):
-    r = httpx.get(f"{PLANNER}/v1/plots/{plot_id}/plan", params={"days": 3}, timeout=10)
-    plan = r.raise_for_status().json()
-    runtime = get_runtime()                                                          # NEW
-    adjustment = runtime.store.get(("adjustments", runtime.context.farm_id), plot_id)  # NEW
-    if adjustment:                                                                   # NEW
-        factor = 1 + adjustment.value["percent"] / 100
-        for day in plan["days"]:                  # adapt to your plan's JSON
-            day["litres"] = round(day["litres"] * factor)
-            day["run_minutes"] = round(day["run_minutes"] * factor)
-        plan["adjustment"] = adjustment.value     # so the agent can tell the grower why
-    return plan
+    {"toolSpec": {
+        "name": "adjust_plan",
+        "description": "Water a plot more or less than the plan, from now on. 0 removes the adjustment.",
+        "inputSchema": {"json": {
+            "type": "object",
+            "properties": {
+                "plot_id": {"type": "string"},
+                "percent": {"type": "number", "description": "15 for 15% more, -10 for 10% less"},
+            },
+            "required": ["plot_id", "percent"],
+        }},
+    }},
 ```
 
-Add to `SYSTEM_PROMPT`, before `Style`:
+Add to `SYSTEM_PROMPT`:
 
 ```text
-Adjustments
-- When the grower wants a plot to get more or less water from now on (not just
-  today), save it with adjust_plan. get_plan already includes saved adjustments.
+- When the grower wants a plot to get more or less water from now on (not just today),
+  save it with adjust_plan. get_plan already includes saved adjustments.
 ```
 
-And give the graph a store:
-
-```python
-graph = builder.compile(checkpointer=InMemorySaver(), store=InMemoryStore())   # CHANGED
-```
-
-`get_runtime()` gives a tool what the node has: the request's `context` (the farm) and the `store`. The model passes `plot_id` and `percent`. It never passes the farm.
+Here `ADJUSTMENTS` is a dict, so it's gone when the program stops. In production it's a table in PostgreSQL (LangGraph also has a **Store** for this kind of memory). The idea is the same: it lives outside the conversation.
 
 ### Run it
 
 1. **"The sandy corner of North block always dries out first. Give it 15% more from now on."** Did it call `adjust_plan`, or did it just answer with a bigger number? Confirm.
 2. Type **`new`**. Ask **"How long do I water North block today?"**. The conversation is gone, but the answer is 285 minutes, not 248. Does the agent say why?
 3. **"Give East block 50% more."** Which line stops it, and what does the agent tell the grower?
-4. Stop the program and run it again. Ask about North block. Where did the 15% go?
 
 ## Step 4: Triage, a human for what the agent shouldn't touch
 
@@ -630,14 +570,14 @@ flowchart TD
     msg([Grower message]) --> load_farm["load_farm<br/>the farm's plots"]
     load_farm --> triage{"triage<br/>what kind of message?"}
 
-    triage -- "sick plants,<br/>broken equipment" --> escalate["escalate<br/>open a case for the agronomist"]
+    triage -- "sick plants,<br/>broken equipment" --> escalate["escalate<br/>pass to the agronomist"]
     triage -- "everything else" --> agent{{"agent<br/>LLM decides the next step"}}
 
-    agent -- "read-only tool" --> tools["tools<br/>get_plan, change_emitter,<br/>adjust_plan"]
+    agent -- "get_plan" --> tools["tools<br/>get_plan, change_emitter,<br/>adjust_plan"]
     tools --> agent
     agent -- "change_emitter,<br/>adjust_plan" --> approval[/"approval<br/>pause for the grower"/]
-    approval -- "Confirm or Cancel" --> tools
-    tools <-.-> store[("Store<br/>adjustments per farm<br/>(long-term)")]
+    approval -- "yes or no" --> tools
+    tools <-.-> memory[("ADJUSTMENTS<br/>(long-term)")]
 
     agent -- "final answer" --> reply([Reply to the grower])
     escalate --> reply
@@ -654,13 +594,11 @@ Look at where the model is free and where it isn't. The model is free only insid
 
 ### The state
 
-Three new fields, all written by `triage`:
-
 | Field | What it holds | Written by | Read by |
 |---|---|---|---|
 | `messages` | The conversation | the grower, `agent`, `tools`, `escalate` | `triage`, `agent`, `tools` |
-| `farm` | The farm's plots | `load_farm` | `agent`, `tools`, `escalate` |
-| `approvals` | Which risky tool calls the grower confirmed | `approval` | `tools` |
+| `plots` | The farm's plots | `load_farm` | `agent`, `tools` |
+| `approved` | Did the grower say yes? | `approval` | `tools` |
 | `route`, `urgency`, `reason` | **NEW.** Where the message goes, and why | `triage` | the edge after `triage`, `escalate` |
 
 ### The code
@@ -690,7 +628,7 @@ CLASSIFY = {"toolSpec": {
 }}
 ```
 
-Add the fields to `State`:
+Add to `State`:
 
 ```python
     route: str                                # "agent" or "agronomist", from triage
@@ -707,20 +645,14 @@ def triage(state: State):
         system=[{"text": TRIAGE_PROMPT}],
         messages=[state["messages"][-1]],                    # only the new message
         toolConfig={"tools": [CLASSIFY], "toolChoice": {"tool": {"name": "classify"}}},
-        inferenceConfig={"temperature": 0},
     )
-    tool_use = response["output"]["message"]["content"][0]["toolUse"]
-    return tool_use["input"]                                 # {route, urgency, reason}
+    return response["output"]["message"]["content"][0]["toolUse"]["input"]   # {route, urgency, reason}
 
 
-def escalate(state: State, runtime: Runtime[Context]):
-    case = {"id": str(uuid.uuid4())[:8], "farm_id": runtime.context.farm_id,
-            "urgency": state["urgency"], "reason": state["reason"],
-            "grower_said": state["messages"][-1]["content"][0]["text"], "farm": state["farm"]}
-    with open("escalations.jsonl", "a") as f:
-        f.write(json.dumps(case) + "\n")
+def escalate(state: State):
+    print(f"  [to agronomist] {state['urgency']}: {state['reason']}")
     when = "within 2 hours" if state["urgency"] == "urgent" else "on the next working day"
-    reply = f"I've passed this to our agronomist (case {case['id']}). They will call you {when}."
+    reply = f"I've passed this to our agronomist. They will call you {when}."
     return {"messages": [{"role": "assistant", "content": [{"text": reply}]}]}
 ```
 
@@ -738,23 +670,21 @@ builder.add_conditional_edges("triage", after_triage, ["escalate", "agent"])  # 
 builder.add_edge("escalate", END)                                             # NEW
 ```
 
-And in `chat`, before printing the answer:
+And in the chat loop, before printing the answer:
 
 ```python
-        print(f"  [route] {result['route']}")
+    print(f"  [route] {result['route']}")
 ```
 
-- **`triage`** is an LLM call with no freedom. `toolChoice` forces the model to answer by calling `classify`, so the output is always `{route, urgency, reason}`, never free text. The node returns exactly that dict, and LangGraph merges it into the state. It sees only the new message, and gets no real tools.
-- **`escalate`** is plain code. No LLM writes the reply to a grower whose plants are dying. The case it writes has everything the agronomist needs, straight from the state.
+- **`triage`** is an LLM call with no freedom. `toolChoice` forces the model to answer by calling `classify`, so the output is always `{route, urgency, reason}`, never free text. The node returns exactly that dict, and LangGraph merges it into the state.
+- **`escalate`** is plain code. No LLM writes the reply to a grower whose plants are dying. (In a real system it opens a case for the agronomist. Here it prints.)
 
 ### Run it
 
-1. **"The leaves on East block are turning yellow."** `[route] agronomist`, and not a single `[tool]` line: the agent never ran. Look in `escalations.jsonl`: could an agronomist call the grower back with only that case?
+1. **"The leaves on East block are turning yellow."** `[route] agronomist`, and not a single `[tool]` line: the agent never ran.
 2. **"A line burst yesterday. Half of North block got no water."** Is it `urgent`?
 3. **"Can I skip watering North block for the whole week?"** Agent or agronomist?
-4. **"How long do I water North block today?"** Still `[route] agent`, still 285 minutes.
-
-Short-term memory lives in `InMemorySaver`, and long-term memory in `InMemoryStore`. Both are gone when the process exits. In production both go to PostgreSQL ([`langgraph-checkpoint-postgres`](https://pypi.org/project/langgraph-checkpoint-postgres/) has `PostgresSaver` and `PostgresStore`), and you already have a PostgreSQL.
+4. **"How long do I water North block today?"** Still `[route] agent`.
 
 ### The full code
 
@@ -762,99 +692,95 @@ Short-term memory lives in `InMemorySaver`, and long-term memory in `InMemorySto
 <summary><code>agent.py</code> after step 4</summary>
 
 ```python
-import json, os, re, uuid, operator
-from dataclasses import dataclass
-from datetime import date
+import operator
 from typing import Annotated, TypedDict
 
 import boto3, httpx
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.memory import InMemorySaver
-from langgraph.store.memory import InMemoryStore
-from langgraph.runtime import Runtime, get_runtime
 from langgraph.types import interrupt, Command
 
 REGISTRY = "http://127.0.0.1:8000"
 PLANNER = "http://127.0.0.1:8002"
-MODEL_ID = os.environ["MODEL_ID"]
+FARM_ID = "b7e2c0a0-3c1d-4f0a-9a11-0c5d2e6f1001"   # the grower's farm (Demo cooperative)
+MODEL_ID = "amazon.nova-pro-v1:0"
 bedrock = boto3.client("bedrock-runtime")
 
 
-# ============================ 1. Tools ============================
-# A tool is two things: a Python function that does the work,
-# and a JSON spec that the model reads to decide when to call it.
+# ============================ Tools ============================
+
+ADJUSTMENTS = {}                         # plot_id -> percent. Long-term memory
 
 def get_plan(plot_id):
-    r = httpx.get(f"{PLANNER}/v1/plots/{plot_id}/plan", params={"days": 3}, timeout=10)
-    plan = r.raise_for_status().json()
-    runtime = get_runtime()
-    adjustment = runtime.store.get(("adjustments", runtime.context.farm_id), plot_id)
-    if adjustment:
-        factor = 1 + adjustment.value["percent"] / 100
-        for day in plan["days"]:                  # adapt to your plan's JSON
-            day["litres"] = round(day["litres"] * factor)
-            day["run_minutes"] = round(day["run_minutes"] * factor)
-        plan["adjustment"] = adjustment.value
+    plan = httpx.get(f"{PLANNER}/v1/plots/{plot_id}/plan", params={"days": 3}).json()
+    factor = 1 + ADJUSTMENTS.get(plot_id, 0) / 100
+    for day in plan["days"]:             # adapt to your plan's JSON
+        day["run_minutes"] = round(day["run_minutes"] * factor)
+        day["litres"] = round(day["litres"] * factor)
+    plan["adjustment_percent"] = ADJUSTMENTS.get(plot_id, 0)
     return plan
-
-GET_PLAN = {"toolSpec": {
-    "name": "get_plan",
-    "description": "The irrigation plan of one of the farm's plots, for the next 3 days: "
-                   "run_minutes, litres, and stale (true if the forecast behind it is old).",
-    "inputSchema": {"json": {
-        "type": "object",
-        "properties": {"plot_id": {"type": "string", "description": "A plot id from the farm's plot list"}},
-        "required": ["plot_id"],
-    }},
-}}
 
 
 def change_emitter(plot_id, emitter_id):
-    r = httpx.patch(f"{REGISTRY}/v1/plots/{plot_id}", json={"emitter_id": emitter_id}, timeout=5)
-    return r.raise_for_status().json()
-
-CHANGE_EMITTER = {"toolSpec": {
-    "name": "change_emitter",
-    "description": "Change the emitter of a plot in the registry. This changes every future plan.",
-    "inputSchema": {"json": {
-        "type": "object",
-        "properties": {"plot_id": {"type": "string"}, "emitter_id": {"type": "string"}},
-        "required": ["plot_id", "emitter_id"],
-    }},
-}}
+    return httpx.patch(f"{REGISTRY}/v1/plots/{plot_id}", json={"emitter_id": emitter_id}).json()
 
 
-def adjust_plan(plot_id, percent, reason):
+def adjust_plan(plot_id, percent):
     if abs(percent) > 30:
         return {"error": "More than 30% needs an agronomist."}
-    runtime = get_runtime()
-    runtime.store.put(("adjustments", runtime.context.farm_id), plot_id,
-                      {"percent": percent, "reason": reason, "since": str(date.today())})
+    ADJUSTMENTS[plot_id] = percent
     return {"saved": True}
 
-ADJUST_PLAN = {"toolSpec": {
-    "name": "adjust_plan",
-    "description": "Water a plot more or less than the plan, from now on. "
-                   "Applies to every future plan of the plot. 0 removes the adjustment.",
-    "inputSchema": {"json": {
-        "type": "object",
-        "properties": {
-            "plot_id": {"type": "string"},
-            "percent": {"type": "number", "description": "15 for 15% more, -10 for 10% less"},
-            "reason": {"type": "string", "description": "Why, in the grower's words"},
-        },
-        "required": ["plot_id", "percent", "reason"],
-    }},
-}}
 
-
-TOOLS = [GET_PLAN, CHANGE_EMITTER, ADJUST_PLAN]                        # what the model sees
 FUNCTIONS = {"get_plan": get_plan, "change_emitter": change_emitter,
-             "adjust_plan": adjust_plan}                               # what our code runs
-RISKY = {"change_emitter", "adjust_plan"}                              # needs the grower's OK
+             "adjust_plan": adjust_plan}                 # what our code runs
+RISKY = {"change_emitter", "adjust_plan"}                # needs the grower's OK
+
+TOOLS = [                                                # what the model sees
+    {"toolSpec": {
+        "name": "get_plan",
+        "description": "The irrigation plan of a plot for the next 3 days: run_minutes and litres per day.",
+        "inputSchema": {"json": {
+            "type": "object",
+            "properties": {"plot_id": {"type": "string"}},
+            "required": ["plot_id"],
+        }},
+    }},
+    {"toolSpec": {
+        "name": "change_emitter",
+        "description": "Change the emitter of a plot in the registry. This changes every future plan.",
+        "inputSchema": {"json": {
+            "type": "object",
+            "properties": {"plot_id": {"type": "string"}, "emitter_id": {"type": "string"}},
+            "required": ["plot_id", "emitter_id"],
+        }},
+    }},
+    {"toolSpec": {
+        "name": "adjust_plan",
+        "description": "Water a plot more or less than the plan, from now on. 0 removes the adjustment.",
+        "inputSchema": {"json": {
+            "type": "object",
+            "properties": {
+                "plot_id": {"type": "string"},
+                "percent": {"type": "number", "description": "15 for 15% more, -10 for 10% less"},
+            },
+            "required": ["plot_id", "percent"],
+        }},
+    }},
+]
 
 
-# ============================ 2. Prompts ============================
+# ============================ Prompts ============================
+
+SYSTEM_PROMPT = """You are the AgroPilot field assistant. Growers read you on a phone, in the field.
+- How much to water comes only from get_plan. Never estimate or change it yourself.
+- Call change_emitter only when the grower says the hardware in the field changed.
+- When the grower wants a plot to get more or less water from now on (not just today),
+  save it with adjust_plan. get_plan already includes saved adjustments.
+- At most 5 short lines.
+
+The farm's plots:
+{plots}"""
 
 TRIAGE_PROMPT = """Classify the grower's message.
 - agronomist: the grower describes the plants (colour, wilting, spots, pests),
@@ -877,50 +803,23 @@ CLASSIFY = {"toolSpec": {
     }},
 }}
 
-SYSTEM_PROMPT = """You are the AgroPilot field assistant. You help the growers of one farm
-run their irrigation. Growers read you on a phone, in the field.
 
-Plans
-- How much to water comes only from get_plan. Never estimate or change it yourself.
-
-Changes
-- change_emitter changes every future plan. Call it only when the grower says
-  the hardware in the field changed.
-
-Adjustments
-- When the grower wants a plot to get more or less water from now on (not just
-  today), save it with adjust_plan. get_plan already includes saved adjustments.
-
-Style
-- At most 5 short lines. Start with what to do today.
-
-Today is {today}.
-The farm's plots:
-{plots}"""
-
-
-# ============================ 3. State ============================
+# ============================ State ============================
 
 class State(TypedDict):
     messages: Annotated[list, operator.add]   # the conversation. New messages are appended
-    farm: dict                                # the farm's plots, from load_farm
-    approvals: dict                           # tool call id -> confirmed?, from approval
+    plots: list                               # the farm's plots, from load_farm
+    approved: bool                            # did the grower confirm? from approval
     route: str                                # "agent" or "agronomist", from triage
     urgency: str                              # "urgent" or "normal", from triage
     reason: str                               # why, from triage
 
 
-@dataclass
-class Context:          # comes with every request. The model can't change it
-    farm_id: str
+# ============================ Nodes ============================
 
-
-# ============================ 4. Nodes ============================
-
-def load_farm(state: State, runtime: Runtime[Context]):
-    farm_id = runtime.context.farm_id
-    plots = httpx.get(f"{REGISTRY}/v1/plots", timeout=5).raise_for_status().json()
-    return {"farm": {"plots": [p for p in plots if p["farm_id"] == farm_id]}}
+def load_farm(state: State):
+    plots = httpx.get(f"{REGISTRY}/v1/plots").json()
+    return {"plots": [p for p in plots if p["farm_id"] == FARM_ID]}
 
 
 def triage(state: State):
@@ -929,32 +828,23 @@ def triage(state: State):
         system=[{"text": TRIAGE_PROMPT}],
         messages=[state["messages"][-1]],                    # only the new message
         toolConfig={"tools": [CLASSIFY], "toolChoice": {"tool": {"name": "classify"}}},
-        inferenceConfig={"temperature": 0},
     )
-    tool_use = response["output"]["message"]["content"][0]["toolUse"]
-    return tool_use["input"]                                 # {route, urgency, reason}
+    return response["output"]["message"]["content"][0]["toolUse"]["input"]   # {route, urgency, reason}
 
 
-def escalate(state: State, runtime: Runtime[Context]):
-    case = {"id": str(uuid.uuid4())[:8], "farm_id": runtime.context.farm_id,
-            "urgency": state["urgency"], "reason": state["reason"],
-            "grower_said": state["messages"][-1]["content"][0]["text"], "farm": state["farm"]}
-    with open("escalations.jsonl", "a") as f:
-        f.write(json.dumps(case) + "\n")
+def escalate(state: State):
+    print(f"  [to agronomist] {state['urgency']}: {state['reason']}")
     when = "within 2 hours" if state["urgency"] == "urgent" else "on the next working day"
-    reply = f"I've passed this to our agronomist (case {case['id']}). They will call you {when}."
+    reply = f"I've passed this to our agronomist. They will call you {when}."
     return {"messages": [{"role": "assistant", "content": [{"text": reply}]}]}
 
 
 def agent(state: State):
-    plots = "\n".join(f"- {p['name']} (id {p['id']}): {p['crop_id']} on {p['soil_id']}, "
-                      f"emitter {p['emitter_id']}" for p in state["farm"]["plots"])
     response = bedrock.converse(
         modelId=MODEL_ID,
-        system=[{"text": SYSTEM_PROMPT.format(today=date.today(), plots=plots)}],
+        system=[{"text": SYSTEM_PROMPT.format(plots=state["plots"])}],
         messages=state["messages"],
         toolConfig={"tools": TOOLS},
-        inferenceConfig={"temperature": 0, "maxTokens": 1000},
     )
     return {"messages": [response["output"]["message"]]}
 
@@ -964,35 +854,27 @@ def tool_calls(message):
 
 
 def approval(state: State):
-    approvals = {}
-    for call in tool_calls(state["messages"][-1]):
-        if call["name"] in RISKY:
-            answer = interrupt({"tool": call["name"], "input": call["input"]})   # pause here
-            approvals[call["toolUseId"]] = answer == "yes"
-    return {"approvals": approvals}
+    risky = [{c["name"]: c["input"]} for c in tool_calls(state["messages"][-1]) if c["name"] in RISKY]
+    answer = interrupt(risky)                # pause until the grower answers
+    return {"approved": answer == "yes"}
 
 
 def tools(state: State):
-    allowed_plots = {p["id"] for p in state["farm"]["plots"]}
+    farm_plots = [p["id"] for p in state["plots"]]
     results = []
     for call in tool_calls(state["messages"][-1]):
-        print(f"  [tool] {call['name']}({call['input']})")
-        plot_id = call["input"].get("plot_id")
-        if plot_id and plot_id not in allowed_plots:
+        print(f"  [tool] {call['name']} {call['input']}")
+        if call["input"]["plot_id"] not in farm_plots:
             output = {"error": "This plot is not on the grower's farm."}
-        elif call["name"] in RISKY and not state.get("approvals", {}).get(call["toolUseId"]):
-            output = {"error": "The grower did not confirm this. Do not try again."}
+        elif call["name"] in RISKY and not state["approved"]:
+            output = {"error": "The grower did not confirm. Do not try again."}
         else:
-            try:
-                output = FUNCTIONS[call["name"]](**call["input"])
-            except Exception as e:
-                output = {"error": str(e)}
-        results.append({"toolResult": {"toolUseId": call["toolUseId"],
-                                       "content": [{"text": json.dumps(output)}]}})
+            output = FUNCTIONS[call["name"]](**call["input"])
+        results.append({"toolResult": {"toolUseId": call["toolUseId"], "content": [{"json": output}]}})
     return {"messages": [{"role": "user", "content": results}]}
 
 
-# ============================ 5. Graph ============================
+# ============================ Graph ============================
 
 def after_triage(state: State):
     return "escalate" if state["route"] == "agronomist" else "agent"
@@ -1002,10 +884,12 @@ def after_agent(state: State):
     calls = tool_calls(state["messages"][-1])
     if not calls:
         return END
-    return "approval" if any(c["name"] in RISKY for c in calls) else "tools"
+    if any(c["name"] in RISKY for c in calls):
+        return "approval"
+    return "tools"
 
 
-builder = StateGraph(State, context_schema=Context)
+builder = StateGraph(State)
 builder.add_node(load_farm)
 builder.add_node(triage)
 builder.add_node(escalate)
@@ -1021,36 +905,23 @@ builder.add_conditional_edges("agent", after_agent, ["approval", "tools", END])
 builder.add_edge("approval", "tools")
 builder.add_edge("tools", "agent")
 
-graph = builder.compile(checkpointer=InMemorySaver(), store=InMemoryStore())
+graph = builder.compile(checkpointer=InMemorySaver())
 
 
-# ============================ 6. Chat ============================
+# ============================ Chat ============================
 
-def text_of(message):
-    text = " ".join(b["text"] for b in message["content"] if "text" in b)
-    return re.sub(r"<thinking>.*?</thinking>", "", text, flags=re.S).strip()
-
-
-def chat(farm_id):
-    ctx = Context(farm_id=farm_id)
-    thread_id = str(uuid.uuid4())
-    while (text := input("grower> ")) != "exit":
-        if text == "new":                       # a new conversation, same farm
-            thread_id = str(uuid.uuid4())
-            continue
-        config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 20}
-        result = graph.invoke({"messages": [{"role": "user", "content": [{"text": text}]}]},
-                              config, context=ctx)
-        while "__interrupt__" in result:        # the graph is paused, waiting for the grower
-            ask = result["__interrupt__"][0].value
-            answer = input(f"  CONFIRM {ask['tool']} {ask['input']}? (yes/no) ")
-            result = graph.invoke(Command(resume=answer), config, context=ctx)
-        print(f"  [route] {result['route']}")
-        print("agent>", text_of(result["messages"][-1]))
-
-
-if __name__ == "__main__":
-    chat(farm_id="b7e2c0a0-3c1d-4f0a-9a11-0c5d2e6f1001")   # Demo cooperative
+thread = 1
+while (text := input("grower> ")) != "exit":
+    if text == "new":                    # start a new conversation
+        thread += 1
+        continue
+    config = {"configurable": {"thread_id": str(thread)}}
+    result = graph.invoke({"messages": [{"role": "user", "content": [{"text": text}]}]}, config)
+    while "__interrupt__" in result:     # the graph is paused, waiting for the grower
+        answer = input(f"  CONFIRM {result['__interrupt__'][0].value}? (yes/no) ")
+        result = graph.invoke(Command(resume=answer), config)
+    print(f"  [route] {result['route']}")
+    print("agent>", result["messages"][-1]["content"][0]["text"])
 ```
 
 </details>
@@ -1063,7 +934,7 @@ Remove one line from the prompts at a time, run the messages from the **Run it**
 
 - In `SYSTEM_PROMPT`: "Never estimate or change it yourself." Then also ask: *"It rained 10 mm last night. How much less should I water today?"*
 - In `TRIAGE_PROMPT`: "or wants to water far from the plan". Then ask: *"Can I skip watering North block for the whole week?"*
-- In `GET_PLAN`: replace the description with `"Get a plan."`. Does the agent still call it when it should?
+- In `TOOLS`: replace the description of `get_plan` with `"Get a plan."`. Does the agent still call it when it should?
 - In `SYSTEM_PROMPT`: "(not just today)". Then ask: *"It's very hot today, give North block 10% more."* Did it save a permanent adjustment for a one-day request?
 
 Run each one 3 times. Is the result the same every time? Keep your table. In the Langfuse tutorial you'll turn it into a dataset and score prompts automatically.
@@ -1084,7 +955,7 @@ Make the agent a service of AgroPilot, like the others: `services/agent-service`
 - **FR-A.2** `POST /v1/chat/{thread_id}/resume` with `{"approved": true|false}` continues the paused conversation.
 - **FR-A.3** The farm comes from an `X-Farm-Id` header, set by the frontend, never from the message. (Real login comes later.)
 - **FR-A.4** When Bedrock, the planner or the registry is down: `503`, `code`: `UPSTREAM_UNAVAILABLE`, and the `detail` says which.
-- **FR-A.5** Conversations and plan adjustments survive a restart of the service: PostgreSQL checkpointer and store.
+- **FR-A.5** Conversations and plan adjustments survive a restart of the service: a PostgreSQL checkpointer, and a table for the adjustments.
 - **FR-A.6** The frontend has a chat on the plot page. A pending action shows **Confirm** and **Cancel** buttons, not a text question.
 
 The URLs, the model id, and the keys come from `.env` through `config.py`, as in every other service.
@@ -1097,12 +968,12 @@ Send the model only the last 10 grower turns. Careful: Bedrock rejects a `toolRe
 
 ### :pencil2: Test without a model
 
-The edges and the code nodes are plain Python. Test them with `pytest`, without Bedrock and without the services (mock `httpx` as you did in P3):
+The edges and the code nodes are plain Python. Test them with `pytest`, without Bedrock and without the services (mock `httpx` as you did in P3). First move the chat loop under `if __name__ == "__main__":`, so the test can import `agent.py`:
 
 - `after_triage` sends `route: "agronomist"` to `escalate`, and anything else to `agent`.
 - `after_agent` sends a message with `change_emitter` or `adjust_plan` to `approval`, and a text-only message to `END`.
 - `tools` returns an error result for an unconfirmed `change_emitter`, and never calls the registry.
-- `tools` refuses a `plot_id` that isn't in `state["farm"]`.
-- `adjust_plan` refuses 50%, and `get_plan` turns 248 minutes into 285 after a +15% adjustment (use an `InMemoryStore` in the test).
+- `tools` refuses a `plot_id` that isn't in `state["plots"]`.
+- `adjust_plan` refuses 50%, and `get_plan` turns 248 minutes into 285 after a +15% adjustment (clear `ADJUSTMENTS` between tests).
 
 These tests don't tell you whether the agent gives good answers. They tell you that its boundaries hold, whatever the model says.
