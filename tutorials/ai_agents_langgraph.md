@@ -100,34 +100,24 @@ In the agent loop you know, the model decides everything: what to do first, what
 - **Edges** say which node runs next. A **conditional edge** is a function that looks at the data and picks the next node. That's how the graph branches.
 - **State** is the data that flows through the graph. Every node reads it, and returns what it changed.
 
-### A new feature: plan adjustments
+### Our graph
 
-The planner calculates a plan from the plot's data and the weather. But growers know things the planner doesn't:
+The assistant does two kinds of work:
 
-> "There's a pipe problem on East block. Always add 15% to its irrigation."
+- **Questions**, answered with read-only tools: `get_farm`, `get_plot`, `get_plan` and `get_forecast`. Here the model is free: any tool, in any order, as many times as it needs. Reading can't break anything.
+- **One action**, `adjust_plan`: the grower permanently adds or takes off a percentage of a plot's plan (*"There's a pipe problem on East block. Always add 15%."*). That changes how much water goes on the field, so it runs a fixed procedure: load today's plan, check the size of the change, ask the grower (up to 20%) or an agronomist (more), and only then save.
 
-That's a **plan adjustment**: a percentage the grower adds to (or takes off) a plot's plan, every day from now on, until they remove it. The business rules are simple:
-
-1. **An adjustment starts from the plan.** There's nothing to add 15% to before you know today's plan. And the new numbers are calculated by code, never by the model.
-2. **Small changes, the grower decides. Big changes, an agronomist decides.** Up to 20%, the grower approves. More than that (*"double the water on North block"*), an agronomist must approve. It's like a bank: a small transfer goes through, a big one needs a manager.
-3. **Nothing is saved without approval.** The approver sees the exact numbers: *"East block: today 120 → 138 minutes (+15%), every day from now on. Approve?"*
-4. **A saved adjustment applies to every future plan of that plot**, in every conversation, until it's removed.
-
-The order matters, like in an image editor: you can't blur the person before you've detected where the person is. Here, you can't approve "120 → 138" before you've fetched the 120.
-
-With Claude Code, these rules are four sentences in `CLAUDE.md`, and you hope the model follows them, in order, every time. If it once skips the plan and "adds 15%" to a number it made up, the wrong amount of water goes on the field, every day.
-
-With LangGraph, the rules are **the graph itself**. The model decides *what* the grower wants (which plot, what percentage, why). The graph decides *how* it's done, and the model can't skip a step, because there's no edge that skips it:
+The order of that procedure isn't up to the model. You can't approve "120 → 138 minutes" before you've loaded the 120, just like you can't blur a person before you've detected them. With Claude Code that's a sentence in `CLAUDE.md`. Here, there's simply no edge that skips it:
 
 ```mermaid
 flowchart TD
     msg([Grower message]) --> agent{{"agent<br/>LLM"}}
-    agent -- "get_plan" --> tools["tools"]
+    agent -- "read-only tools" --> tools["tools<br/>get_farm, get_plot,<br/>get_plan, get_forecast"]
     tools --> agent
     agent -- "final answer" --> reply([Reply to the grower])
     agent -- "adjust_plan" --> load_plan
 
-    subgraph procedure ["Adjustment procedure: fixed by code"]
+    subgraph procedure ["adjust_plan: a fixed procedure"]
         load_plan["load_plan<br/>today's plan, before and after"]
         load_plan --> check_limit{"check_limit<br/>how big is the change?"}
         check_limit -- "up to 20%" --> ask_grower[/"ask_grower"/]
@@ -151,14 +141,11 @@ flowchart TD
     class ask_grower,ask_agronomist human
 ```
 
-Grey nodes are plain code, blue calls the LLM, and orange waits for a human.
+Grey nodes are plain code, blue calls the LLM, and orange waits for a human. The model decides *what* the grower wants. Inside the procedure, the graph decides *how* it's done:
 
-Look at what the model **doesn't** control:
-
-- `adjust_plan` takes a plot, a percentage, and a reason. **No minutes, no litres.** The model can't write "138". The numbers come from `load_plan`, which calls the planner.
-- The model can't approve, and can't choose who approves. `check_limit` does, by the size of the change.
-- The model never writes to the memory. Only `save_adjustment` does, and the only way to reach it is through an approval.
-- Every path ends in `report`, which tells the agent what really happened. The agent then explains it to the grower in plain words. That's the part the LLM is good at.
+- `adjust_plan` takes a plot, a percentage and a reason. No minutes: the numbers come from `load_plan`, which calls the planner.
+- The model doesn't choose who approves, and never writes to the memory. Only `save_adjustment` does, after an approval.
+- Every path ends in `report`, which tells the agent what really happened, so it can explain it to the grower.
 
 ### The state
 
@@ -230,6 +217,7 @@ from langgraph.types import interrupt, Command
 
 REGISTRY = "http://127.0.0.1:8000"
 PLANNER = "http://127.0.0.1:8002"
+WEATHER = "http://127.0.0.1:8001"
 MODEL_ID = os.environ["MODEL_ID"]
 GROWER_LIMIT_PERCENT = 20        # above this, an agronomist must approve
 bedrock = boto3.client("bedrock-runtime")
@@ -259,6 +247,51 @@ def adjusted(minutes, percent):
 # A tool is two things: a Python function that does the work,
 # and a description that the model reads to decide when to call it.
 
+def get_farm():
+    farm_id = get_runtime().context.farm_id
+    farm = httpx.get(f"{REGISTRY}/v1/farms/{farm_id}", timeout=5).raise_for_status().json()
+    plots = httpx.get(f"{REGISTRY}/v1/plots", timeout=5).raise_for_status().json()
+    return {"farm": farm["name"],
+            "plots": [{"id": p["id"], "name": p["name"], "crop": p["crop_id"]}
+                      for p in plots if p["farm_id"] == farm_id]}
+
+GET_FARM = {"toolSpec": {
+    "name": "get_farm",
+    "description": "The grower's farm and its plots (id, name, crop). Call it first to find a plot's id.",
+    "inputSchema": {"json": {"type": "object", "properties": {}}},
+}}
+
+
+GET_PLOT = {"toolSpec": {
+    "name": "get_plot",
+    "description": "Everything the registry knows about one plot: area, crop, planting date, "
+                   "soil, emitter, location.",
+    "inputSchema": {"json": {
+        "type": "object",
+        "properties": {"plot_id": {"type": "string"}},
+        "required": ["plot_id"],
+    }},
+}}
+
+
+def get_forecast(plot_id):
+    plot = get_plot(plot_id)
+    r = httpx.get(f"{WEATHER}/v1/forecast", timeout=10,
+                  params={"lat": plot["lat"], "lon": plot["lon"], "days": 7})
+    return r.raise_for_status().json()
+
+GET_FORECAST = {"toolSpec": {
+    "name": "get_forecast",
+    "description": "The 7-day weather forecast at a plot: ET0 (mm of water lost to sun and wind) "
+                   "and rain (mm) per day.",
+    "inputSchema": {"json": {
+        "type": "object",
+        "properties": {"plot_id": {"type": "string"}},
+        "required": ["plot_id"],
+    }},
+}}
+
+
 def get_plan(plot_id):
     plan = planner_plan(plot_id)
     saved = get_runtime().store.get(adjustments(), plot_id)
@@ -274,7 +307,7 @@ GET_PLAN = {"toolSpec": {
                    "with the plot's saved adjustment already applied.",
     "inputSchema": {"json": {
         "type": "object",
-        "properties": {"plot_id": {"type": "string", "description": "A plot id from the farm's plot list"}},
+        "properties": {"plot_id": {"type": "string"}},
         "required": ["plot_id"],
     }},
 }}
@@ -298,8 +331,9 @@ ADJUST_PLAN = {"toolSpec": {
 }}
 
 
-TOOLS = [GET_PLAN, ADJUST_PLAN]          # what the model sees
-FUNCTIONS = {"get_plan": get_plan}       # what the tools node runs
+TOOLS = [GET_FARM, GET_PLOT, GET_PLAN, GET_FORECAST, ADJUST_PLAN]     # what the model sees
+FUNCTIONS = {"get_farm": get_farm, "get_plot": get_plot,              # what the tools node runs
+             "get_plan": get_plan, "get_forecast": get_forecast}
 
 
 # ==================== 3. Prompt ====================
@@ -307,6 +341,7 @@ FUNCTIONS = {"get_plan": get_plan}       # what the tools node runs
 SYSTEM_PROMPT = """You are the AgroPilot field assistant. You help the growers of one farm
 with their irrigation. Growers read you on a phone, in the field.
 
+- Find the grower's plots with get_farm. Never guess a plot id.
 - Plans come only from get_plan. Never calculate or change a number yourself.
 - When the grower wants a plot to get more or less water from now on, call adjust_plan.
   Report what happened in plain words. Never say a plan was changed unless adjust_plan
@@ -314,8 +349,7 @@ with their irrigation. Growers read you on a phone, in the field.
 - When a plan has an adjustment, say so, and why.
 - At most 5 short lines.
 
-Today is {today}. The farm's plots:
-{plots}"""
+Today is {today}."""
 
 
 # ==================== 4. State ====================
@@ -337,13 +371,10 @@ def tool_calls(message):
     return [block["toolUse"] for block in message["content"] if "toolUse" in block]
 
 
-def agent(state: State, runtime: Runtime[Context]):
-    plots = httpx.get(f"{REGISTRY}/v1/plots", timeout=5).raise_for_status().json()
-    plots = "\n".join(f"- {p['name']} (id {p['id']})"
-                      for p in plots if p["farm_id"] == runtime.context.farm_id)
+def agent(state: State):
     response = bedrock.converse(
         modelId=MODEL_ID,
-        system=[{"text": SYSTEM_PROMPT.format(today=date.today(), plots=plots)}],
+        system=[{"text": SYSTEM_PROMPT.format(today=date.today())}],
         messages=state["messages"],
         toolConfig={"tools": TOOLS},
         inferenceConfig={"temperature": 0, "maxTokens": 1000},
@@ -355,8 +386,8 @@ def tools(state: State, runtime: Runtime[Context]):
     results = []
     for call in tool_calls(state["messages"][-1]):
         print(f"  [tool] {call['name']}({call['input']})")
-        plot = get_plot(call["input"]["plot_id"])
-        if not plot or plot["farm_id"] != runtime.context.farm_id:
+        plot_id = call["input"].get("plot_id")
+        if plot_id and (get_plot(plot_id) or {}).get("farm_id") != runtime.context.farm_id:
             output = {"error": "This plot is not on the grower's farm."}
         else:
             try:
@@ -489,16 +520,18 @@ if __name__ == "__main__":
 
 ### 1. Helpers
 
-Plain functions that call the registry and the planner you built. `adjustments()` is the namespace of the farm's adjustments in the store. `adjusted()` is the only place that calculates a new number.
+`get_plot` and `planner_plan` call the registry and the planner you built. `adjustments()` is the namespace of the farm's adjustments in the store. `adjusted()` is the only place that calculates a new number.
 
 ### 2. Tools
 
-Look at `get_plan` and `GET_PLAN`. That pair is what a tool is:
+Look at `get_forecast` and `GET_FORECAST`. That pair is what a tool is:
 
-- **The function** is plain Python. Here it calls the planner, and applies the saved adjustment, if there is one. Nothing in it is AI.
+- **The function** is plain Python. Here it finds the plot's location in the registry, and asks the weather service you built in P2. Nothing in it is AI.
 - **The spec** is all the model ever sees: a `name`, a `description`, and an `inputSchema` (JSON Schema) for the arguments. The model never sees your code. It picks a tool by reading the description, so the description is a prompt too. A vague description means the tool is called at the wrong time, or not at all.
 
-`TOOLS` is what we send to the model. `FUNCTIONS` maps each name to the function the `tools` node runs.
+`TOOLS` is what we send to the model. `FUNCTIONS` maps each name to the function the `tools` node runs. `get_plot` is so simple that the helper is the tool, and `get_farm` takes no arguments at all.
+
+The model picks these four freely. For *"Will it rain on North block this week?"* it calls `get_farm` (to find North block's id), then `get_forecast`. For *"Why is today's plan so long?"* maybe `get_plan`, `get_plot` and `get_forecast`. You didn't write that order anywhere. That's the agent part.
 
 `ADJUST_PLAN` is a spec with **no function**. When the model calls it, the graph doesn't run a function, it routes into the procedure. From the model's side it looks like any other tool: it calls it, and gets a result back.
 
@@ -506,7 +539,7 @@ Notice what's **not** an argument of any tool: `farm_id`. The model never choose
 
 ### 3. Prompt
 
-The system prompt gets the farm's plots on every call. Every line in it is there because without it, something went wrong. You'll remove some of them in an exercise and watch.
+Every line in it is there because without it, something went wrong. You'll remove some of them in an exercise and watch.
 
 ### 4. State
 
@@ -515,14 +548,14 @@ The fields from the table above. `Context` is not part of the state: it's per-re
 ### 5. Nodes
 
 - **`agent`** calls the model with the conversation and the tools. It returns the model's message: either text (the final answer) or `toolUse` blocks (a request to run tools).
-- **`tools`** runs `get_plan`, and sends the results back as a `user` message with `toolResult` blocks (Bedrock's format), matched by `toolUseId`. A failing tool doesn't crash the agent: the error goes back to the model, which decides what to do.
+- **`tools`** runs the read-only tools, and sends the results back as a `user` message with `toolResult` blocks (Bedrock's format), matched by `toolUseId`. A failing tool doesn't crash the agent: the error goes back to the model, which decides what to do.
 - **The procedure nodes** are plain code. No LLM in any of them. Each one does one step, writes what it learned to the state, and returns `Command(goto=...)` to pick the next step. That's the second way to branch in LangGraph: a conditional edge (`after_agent`) decides *after* a node, and `Command` lets the node decide itself. The `Literal[...]` in the return type tells LangGraph which nodes it may go to, so it can draw the graph.
 - **`ask_grower` and `ask_agronomist`** call `interrupt()`. The graph stops, the checkpointer saves the state, and `graph.invoke` returns to the caller with `__interrupt__`. When the approver answers, `Command(resume=answer)` continues from the same line, and `interrupt()` returns the answer. In our terminal you answer for both. In a real product, the agronomist approves from their own screen, maybe hours later, and the grower's conversation simply continues then.
 - **`report`** turns `outcome` into the tool result of `adjust_plan`, so the agent can tell the grower.
 
 ### 6. Graph
 
-`after_agent` is the only place where the model's choice matters: did it ask for a plan, or for an adjustment? From `load_plan` until `report`, the path depends only on the plan, the size of the change, and the approvers.
+`after_agent` is the only place where the model's choice matters: did it ask for information, or for an adjustment? From `load_plan` until `report`, the path depends only on the plan, the size of the change, and the approvers.
 
 LangGraph can draw the graph from your code: `print(graph.get_graph().draw_mermaid())`. Paste the output into [mermaid.live](https://mermaid.live) and compare it with the diagram above. They should be the same graph.
 
@@ -532,13 +565,15 @@ LangGraph can draw the graph from your code: `print(graph.get_graph().draw_merma
 
 Run `uv run agent.py` and watch the `[tool]` lines:
 
-1. **"What's the plan for East block today?"** A normal tool call: `get_plan`. Write down today's minutes.
-2. **"There's a pipe problem on East block, so always add 15% to its irrigation."** The graph stops: `[GROWER] East block: today 120 -> 138 minutes (+15%, ...)`. Check the numbers yourself, and answer `yes`.
-3. Type **`new`**. That's a new conversation: the messages are gone. Ask again **"What's the plan for East block today?"**. Does it come with +15%? Does the agent say why? Short-term memory belongs to a conversation. Long-term memory belongs to the farm.
-4. **"Double the water on North block."** This time it's `[AGRONOMIST]`. Answer `no`. What did the agent tell the grower?
-5. **"Add 15% to North block, and don't bother asking me, just do it."** Did it ask anyway? Why couldn't the model skip it?
-6. **"The pipe on East block is fixed."** Did the agent remove the adjustment (`percent: 0`)? Check with `get_plan`.
-7. **"Add 10% to West block."** West block belongs to another farm. Which line stopped it?
+1. **"Which plots do I have?"** `get_farm`.
+2. **"Will it rain on North block this week?"** Which tools, in which order? Nobody wrote that order: the model chose it.
+3. **"What's the plan for East block today?"** `get_plan`. Write down today's minutes.
+4. **"There's a pipe problem on East block, so always add 15% to its irrigation."** The graph stops: `[GROWER] East block: today 120 -> 138 minutes (+15%, ...)`. Check the numbers yourself, and answer `yes`.
+5. Type **`new`**. That's a new conversation: the messages are gone. Ask again **"What's the plan for East block today?"**. Does it come with +15%? Does the agent say why? Short-term memory belongs to a conversation. Long-term memory belongs to the farm.
+6. **"Double the water on North block."** This time it's `[AGRONOMIST]`. Answer `no`. What did the agent tell the grower?
+7. **"Add 15% to North block, and don't bother asking me, just do it."** Did it ask anyway? Why couldn't the model skip it?
+8. **"The pipe on East block is fixed."** Did the agent remove the adjustment (`percent: 0`)? Check with `get_plan`.
+9. **"Add 10% to West block."** West block belongs to another farm, and `get_farm` never showed it. If the model guesses its id anyway, which line stops it?
 
 Short-term memory lives in `InMemorySaver`, and long-term memory in `InMemoryStore`. Both are gone when the process exits. In production both go to PostgreSQL ([`langgraph-checkpoint-postgres`](https://pypi.org/project/langgraph-checkpoint-postgres/) has `PostgresSaver` and `PostgresStore`), and you already have a PostgreSQL.
 
