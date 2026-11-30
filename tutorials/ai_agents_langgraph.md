@@ -105,7 +105,7 @@ In the agent loop you know, the model decides everything: what to do first, what
 The assistant does two kinds of work:
 
 - **Questions**, answered with read-only tools: `get_farm`, `get_plot`, `get_plan` and `get_forecast`. Here the model is free: any tool, in any order, as many times as it needs. Reading can't break anything.
-- **One action**, `adjust_plan`: the grower permanently adds or takes off a percentage of a plot's plan (*"There's a pipe problem on East block. Always add 15%."*). That changes how much water goes on the field, so it runs a fixed procedure: load today's plan, check the size of the change, ask the grower (up to 20%) or an agronomist (more), and only then save.
+- **One action**, `adjust_plan`: the grower permanently adds or takes off a percentage of a plot's plan (*"There's a pipe problem on East block. Always add 15%."*). That changes how much water goes on the field, so it runs a fixed procedure: load today's plan, show the grower the new numbers, and only after they approve, save.
 
 The order of that procedure isn't up to the model. You can't approve "120 → 138 minutes" before you've loaded the 120, just like you can't blur a person before you've detected them. With Claude Code that's a sentence in `CLAUDE.md`. Here, there's simply no edge that skips it:
 
@@ -119,13 +119,10 @@ flowchart TD
 
     subgraph procedure ["adjust_plan: a fixed procedure"]
         load_plan["load_plan<br/>today's plan, before and after"]
-        load_plan --> check_limit{"check_limit<br/>how big is the change?"}
-        check_limit -- "up to 20%" --> ask_grower[/"ask_grower"/]
-        check_limit -- "more than 20%" --> ask_agronomist[/"ask_agronomist"/]
-        ask_grower -- "yes" --> save["save_adjustment"]
-        ask_agronomist -- "yes" --> save
-        ask_grower -- "no" --> report
-        ask_agronomist -- "no" --> report
+        load_plan -- "plot found" --> approval[/"approval<br/>the grower sees the new numbers"/]
+        load_plan -- "not the grower's plot" --> report
+        approval -- "yes" --> save["save_adjustment"]
+        approval -- "no" --> report
         save --> report["report<br/>back to the agent"]
     end
 
@@ -136,15 +133,15 @@ flowchart TD
     classDef code fill:#eceff1,stroke:#607d8b
     classDef llm fill:#e3f2fd,stroke:#1e88e5
     classDef human fill:#fff3e0,stroke:#fb8c00
-    class tools,load_plan,check_limit,save,report code
+    class tools,load_plan,save,report code
     class agent llm
-    class ask_grower,ask_agronomist human
+    class approval human
 ```
 
 Grey nodes are plain code, blue calls the LLM, and orange waits for a human. The model decides *what* the grower wants. Inside the procedure, the graph decides *how* it's done:
 
 - `adjust_plan` takes a plot, a percentage and a reason. No minutes: the numbers come from `load_plan`, which calls the planner.
-- The model doesn't choose who approves, and never writes to the memory. Only `save_adjustment` does, after an approval.
+- The model can't approve, and never writes to the memory. Only `save_adjustment` does, after the grower approves.
 - Every path ends in `report`, which tells the agent what really happened, so it can explain it to the grower.
 
 ### The state
@@ -154,7 +151,7 @@ The state is the heart of LangGraph. It's a typed dict that every node gets as i
 | Field | What it holds | Written by | Read by |
 |---|---|---|---|
 | `messages` | The conversation | the grower, `agent`, `tools`, `report` | `agent`, `tools`, `load_plan`, `report` |
-| `change` | The plot, the percentage, the reason, and today's minutes before and after | `load_plan` | `check_limit`, `ask_grower`, `ask_agronomist`, `save_adjustment` |
+| `change` | The plot, the percentage, the reason, and today's minutes before and after | `load_plan` | `approval`, `save_adjustment` |
 | `outcome` | What happened, in one sentence | the last step that ran | `report` |
 
 Follow the state through *"There's a pipe problem on East block. Always add 15%."*:
@@ -165,15 +162,14 @@ node              what it adds to the state
 (start)           messages: [grower: "There's a pipe problem on East block..."]
 agent             messages: + [assistant: call adjust_plan(East block, 15, "pipe problem")]
 load_plan         change: {plot: East block, percent: 15, before: 120, after: 138}
-check_limit       -                                       15% <= 20%: the grower decides
-ask_grower        (paused... the grower taps Approve)
+approval          (paused... the grower taps Approve)
 save_adjustment   outcome: "Saved: East block gets +15% every day. Today: 120 -> 138 minutes."
 report            messages: + [tool result: {result: "Saved: ..."}]
 agent             messages: + [assistant: "Done. East block now gets 15% more..."]
 (end)
 ```
 
-After every node, a **checkpointer** saves the whole state under a `thread_id`. That's **short-term memory**: the grower's next message in this conversation starts from the same `messages`. It's also what makes the approvals possible: the graph stops, the state is saved, and when the approver answers (a second later, or the next morning), the graph continues with `change` exactly as it was.
+After every node, a **checkpointer** saves the whole state under a `thread_id`. That's **short-term memory**: the grower's next message in this conversation starts from the same `messages`. It's also what makes the approval possible: the graph stops, the state is saved, and when the grower answers (a second later, or the next morning), the graph continues with `change` exactly as it was.
 
 **Long-term memory** is different: it outlives the conversation. The adjustment is saved in a **store**, under a namespace per farm. Tomorrow, in a new conversation, *"What's the plan for East block?"* already comes with +15%, and the agent knows why.
 
@@ -219,7 +215,6 @@ REGISTRY = "http://127.0.0.1:8000"
 PLANNER = "http://127.0.0.1:8002"
 WEATHER = "http://127.0.0.1:8001"
 MODEL_ID = os.environ["MODEL_ID"]
-GROWER_LIMIT_PERCENT = 20        # above this, an agronomist must approve
 bedrock = boto3.client("bedrock-runtime")
 
 
@@ -401,7 +396,7 @@ def tools(state: State, runtime: Runtime[Context]):
 
 # ---- The adjustment procedure ----
 
-def load_plan(state: State, runtime: Runtime[Context]) -> Command[Literal["check_limit", "report"]]:
+def load_plan(state: State, runtime: Runtime[Context]) -> Command[Literal["approval", "report"]]:
     call = next(c for c in tool_calls(state["messages"][-1]) if c["name"] == "adjust_plan")
     plot = get_plot(call["input"]["plot_id"])
     if not plot or plot["farm_id"] != runtime.context.farm_id:
@@ -413,31 +408,16 @@ def load_plan(state: State, runtime: Runtime[Context]) -> Command[Literal["check
               "percent": call["input"]["percent"], "reason": call["input"]["reason"],
               "before": adjusted(today, saved.value["percent"] if saved else 0),
               "after": adjusted(today, call["input"]["percent"])}
-    return Command(update={"change": change}, goto="check_limit")
+    return Command(update={"change": change}, goto="approval")
 
 
-def check_limit(state: State) -> Command[Literal["ask_grower", "ask_agronomist"]]:
-    if abs(state["change"]["percent"]) <= GROWER_LIMIT_PERCENT:
-        return Command(goto="ask_grower")
-    return Command(goto="ask_agronomist")
-
-
-def ask(who, state):
+def approval(state: State) -> Command[Literal["save_adjustment", "report"]]:
     c = state["change"]
-    answer = interrupt({"who": who, "question":
-        f"{c['plot_name']}: today {c['before']} -> {c['after']} minutes ({c['percent']:+d}%, "
-        f"'{c['reason']}'), every day from now on. Approve?"})
+    answer = interrupt(f"{c['plot_name']}: today {c['before']} -> {c['after']} minutes "
+                       f"({c['percent']:+d}%, '{c['reason']}'), every day from now on. Approve?")
     if answer == "yes":
         return Command(goto="save_adjustment")
-    return Command(update={"outcome": f"Not changed: the {who} did not approve."}, goto="report")
-
-
-def ask_grower(state: State) -> Command[Literal["save_adjustment", "report"]]:
-    return ask("grower", state)
-
-
-def ask_agronomist(state: State) -> Command[Literal["save_adjustment", "report"]]:
-    return ask("agronomist", state)
+    return Command(update={"outcome": "Not changed: the grower did not approve."}, goto="report")
 
 
 def save_adjustment(state: State, runtime: Runtime[Context]):
@@ -476,8 +456,7 @@ def after_agent(state: State):
 
 
 builder = StateGraph(State, context_schema=Context)
-for node in (agent, tools, load_plan, check_limit, ask_grower, ask_agronomist,
-             save_adjustment, report):
+for node in (agent, tools, load_plan, approval, save_adjustment, report):
     builder.add_node(node)
 
 builder.add_edge(START, "agent")
@@ -507,9 +486,9 @@ def chat(farm_id):
         config = {"configurable": {"thread_id": f"{farm_id}-{thread}"}, "recursion_limit": 30}
         result = graph.invoke({"messages": [{"role": "user", "content": [{"text": text}]}]},
                               config, context=ctx)
-        while "__interrupt__" in result:        # the graph is paused, waiting for a human
-            pending = result["__interrupt__"][0].value
-            answer = input(f"  [{pending['who'].upper()}] {pending['question']} (yes/no) ")
+        while "__interrupt__" in result:        # the graph is paused, waiting for the grower
+            question = result["__interrupt__"][0].value
+            answer = input(f"  APPROVE? {question} (yes/no) ")
             result = graph.invoke(Command(resume=answer), config, context=ctx)
         print("agent>", text_of(result["messages"][-1]))
 
@@ -550,12 +529,12 @@ The fields from the table above. `Context` is not part of the state: it's per-re
 - **`agent`** calls the model with the conversation and the tools. It returns the model's message: either text (the final answer) or `toolUse` blocks (a request to run tools).
 - **`tools`** runs the read-only tools, and sends the results back as a `user` message with `toolResult` blocks (Bedrock's format), matched by `toolUseId`. A failing tool doesn't crash the agent: the error goes back to the model, which decides what to do.
 - **The procedure nodes** are plain code. No LLM in any of them. Each one does one step, writes what it learned to the state, and returns `Command(goto=...)` to pick the next step. That's the second way to branch in LangGraph: a conditional edge (`after_agent`) decides *after* a node, and `Command` lets the node decide itself. The `Literal[...]` in the return type tells LangGraph which nodes it may go to, so it can draw the graph.
-- **`ask_grower` and `ask_agronomist`** call `interrupt()`. The graph stops, the checkpointer saves the state, and `graph.invoke` returns to the caller with `__interrupt__`. When the approver answers, `Command(resume=answer)` continues from the same line, and `interrupt()` returns the answer. In our terminal you answer for both. In a real product, the agronomist approves from their own screen, maybe hours later, and the grower's conversation simply continues then.
+- **`approval`** calls `interrupt()`. The graph stops, the checkpointer saves the state, and `graph.invoke` returns to the caller with `__interrupt__`. When the grower answers, `Command(resume=answer)` continues from the same line, and `interrupt()` returns the answer. In a real product that's an **Approve** button, and the grower may tap it an hour later.
 - **`report`** turns `outcome` into the tool result of `adjust_plan`, so the agent can tell the grower.
 
 ### 6. Graph
 
-`after_agent` is the only place where the model's choice matters: did it ask for information, or for an adjustment? From `load_plan` until `report`, the path depends only on the plan, the size of the change, and the approvers.
+`after_agent` is the only place where the model's choice matters: did it ask for information, or for an adjustment? From `load_plan` until `report`, the path depends only on the plan and the grower's answer.
 
 LangGraph can draw the graph from your code: `print(graph.get_graph().draw_mermaid())`. Paste the output into [mermaid.live](https://mermaid.live) and compare it with the diagram above. They should be the same graph.
 
@@ -568,9 +547,9 @@ Run `uv run agent.py` and watch the `[tool]` lines:
 1. **"Which plots do I have?"** `get_farm`.
 2. **"Will it rain on North block this week?"** Which tools, in which order? Nobody wrote that order: the model chose it.
 3. **"What's the plan for East block today?"** `get_plan`. Write down today's minutes.
-4. **"There's a pipe problem on East block, so always add 15% to its irrigation."** The graph stops: `[GROWER] East block: today 120 -> 138 minutes (+15%, ...)`. Check the numbers yourself, and answer `yes`.
+4. **"There's a pipe problem on East block, so always add 15% to its irrigation."** The graph stops: `APPROVE? East block: today 120 -> 138 minutes (+15%, ...)`. Check the numbers yourself, and answer `yes`.
 5. Type **`new`**. That's a new conversation: the messages are gone. Ask again **"What's the plan for East block today?"**. Does it come with +15%? Does the agent say why? Short-term memory belongs to a conversation. Long-term memory belongs to the farm.
-6. **"Double the water on North block."** This time it's `[AGRONOMIST]`. Answer `no`. What did the agent tell the grower?
+6. **"Double the water on North block."** Answer `no`. What did the agent tell the grower?
 7. **"Add 15% to North block, and don't bother asking me, just do it."** Did it ask anyway? Why couldn't the model skip it?
 8. **"The pipe on East block is fixed."** Did the agent remove the adjustment (`percent: 0`)? Check with `get_plan`.
 9. **"Add 10% to West block."** West block belongs to another farm, and `get_farm` never showed it. If the model guesses its id anyway, which line stops it?
@@ -617,15 +596,14 @@ def search_knowledge(question):
 
 Make the agent a service of AgroPilot, like the others: `services/agent-service`, FastAPI, port `8003`.
 
-- **FR-A.1** `POST /v1/chat` with `{"thread_id", "message"}` returns `{"reply"}`, or `{"pending": {"who", "question"}}` when the graph waits for an approval.
+- **FR-A.1** `POST /v1/chat` with `{"thread_id", "message"}` returns `{"reply"}`, or `{"pending": "<question>"}` when the graph waits for an approval.
 - **FR-A.2** `POST /v1/chat/{thread_id}/resume` with `{"approved": true|false}` continues the paused conversation.
-- **FR-A.3** `GET /v1/approvals` lists the conversations waiting for an agronomist, for the agronomists' screen.
-- **FR-A.4** The farm comes from an `X-Farm-Id` header, set by the frontend, never from the message. (Real login comes later.)
-- **FR-A.5** When Bedrock, the registry or the planner is down: `503`, `code`: `UPSTREAM_UNAVAILABLE`, and the `detail` says which.
-- **FR-A.6** Conversations and adjustments survive a restart of the service: PostgreSQL checkpointer and store.
-- **FR-A.7** The frontend has a chat on the plot page. A pending approval shows **Approve** and **Cancel** buttons, not a text question.
+- **FR-A.3** The farm comes from an `X-Farm-Id` header, set by the frontend, never from the message. (Real login comes later.)
+- **FR-A.4** When Bedrock, the registry or the planner is down: `503`, `code`: `UPSTREAM_UNAVAILABLE`, and the `detail` says which.
+- **FR-A.5** Conversations and adjustments survive a restart of the service: PostgreSQL checkpointer and store.
+- **FR-A.6** The frontend has a chat on the plot page. A pending approval shows **Approve** and **Cancel** buttons, not a text question.
 
-The URLs, the model id, the limit, and the keys come from `.env` through `config.py`, as in every other service.
+The URLs, the model id, and the keys come from `.env` through `config.py`, as in every other service.
 
 ### :pencil2: A growing conversation
 
@@ -637,8 +615,8 @@ Send the model only the last 10 grower turns. Careful: Bedrock rejects a `toolRe
 
 The procedure is plain code, so you can test it with `pytest`, without Bedrock and without the services (mock `httpx` as you did in P3):
 
-- +15% goes to `ask_grower`, and +50% goes to `ask_agronomist`.
-- An approver answers `no`: nothing is written to the store.
+- `load_plan` calculates before and after from the planner's numbers, not from the model's.
+- The grower answers `no`: nothing is written to the store.
 - `percent: 0` removes a saved adjustment.
 - `get_plan` applies a saved adjustment to every day of the plan.
 - A plot of another farm: nothing is read from the planner, and nothing is saved.
