@@ -499,26 +499,14 @@ Lines that start with `+` are new, and lines with `-` were removed.
      print("agent>", result["messages"][-1]["content"][0]["text"])
 ```
 
-**How the pause works.** `interrupt()` stops the graph in the middle of `approval`. The checkpointer saves the state, and `graph.invoke` returns with `__interrupt__`. Nothing is left running: the grower can answer an hour later. `Command(resume=answer)` continues from the same line, and `interrupt()` returns the answer.
-
-That's another job of the checkpointer: without a saved state, there's nothing to continue.
-
-### Run it
-
-1. **"We replaced the emitters on East block with dripnet-pc-1.6."** The graph stops and asks you to confirm. Answer `no`. What does the agent tell the grower?
-2. Ask again and answer `yes`. Check the registry with `curl`.
-3. **"How long do I water East block today?"** The plan changed, because the planner reads the emitter from the registry.
 
 ## Step 3: Adjusting the plan, with long-term memory
 
 *"The sandy corner of North block always dries out first. Give it 15% more."* This isn't about today. It must hold for **every future plan** of North block, in every future conversation.
 
-The checkpointer can't do it: its memory belongs to one `thread_id`. Type `new`, and it's gone. We need **long-term memory**: memory that belongs to the farm, not to the conversation.
+The checkpointer can't do it: its memory belongs to one `thread_id`. We need **long-term memory**: memory that belongs to the farm, not to the conversation.
 
 Two business rules:
-
-1. **The model never computes irrigation numbers.** It doesn't add 15% in its head. It saves the adjustment, and **code** applies it inside `get_plan`.
-2. **An adjustment changes every future plan, so it's risky.** It goes through `approval`. And more than 30% isn't a tweak: it's a question for an agronomist.
 
 The graph doesn't get a new node. The memory sits next to it:
 
@@ -541,16 +529,6 @@ flowchart TD
     class approval human
 ```
 
-### Two kinds of memory
-
-| | Short-term | Long-term |
-|---|---|---|
-| What | The conversation | Facts that outlive a conversation |
-| Where | The checkpointer, per `thread_id` | `ADJUSTMENTS`, outside the graph |
-| Who writes it | LangGraph, after every node | Our code, when we decide (`adjust_plan`) |
-| Example | "And tomorrow?" knows which plot | North block gets +15%, today and next month |
-
-The state doesn't change in this step: the adjustments aren't in the state.
 
 ### The code
 
@@ -744,17 +722,9 @@ Lines that start with `+` are new, and lines with `-` were removed.
 
 Here `ADJUSTMENTS` is a dict, so it's gone when the program stops. In production it's a table in PostgreSQL (LangGraph also has a **Store** for this kind of memory). The idea is the same: it lives outside the conversation.
 
-### Run it
-
-1. **"The sandy corner of North block always dries out first. Give it 15% more from now on."** Did it call `adjust_plan`, or did it just answer with a bigger number? Confirm.
-2. Type **`new`**. Ask **"How long do I water North block today?"**. The conversation is gone, but the answer is 285 minutes, not 248. Does the agent say why?
-3. **"Give East block 50% more."** Which line stops it, and what does the agent tell the grower?
-
 ## Step 4: Triage, a human for what the agent shouldn't touch
 
-*"The leaves on East block are turning yellow."* Nobody should answer this with a tool call. It needs an agronomist, **now**.
-
-The business rule: **sick plants and broken equipment go to a human.** The model doesn't try to answer these, and it doesn't even get the tools. So a `triage` step classifies the message **before** the agent starts, and sends these cases straight to `escalate`.
+*"The leaves on East block are turning yellow."* Nobody should answer this with a tool call. It needs an agronomist, now!
 
 This is the full graph:
 
@@ -1036,33 +1006,9 @@ Lines that start with `+` are new, and lines with `-` were removed.
 - **`triage`** is an LLM call with no freedom. `toolChoice` forces the model to answer by calling `classify`, so the output is always `{route, urgency, reason}`, never free text. The node returns exactly that dict, and LangGraph merges it into the state.
 - **`escalate`** is plain code. No LLM writes the reply to a grower whose plants are dying. (In a real system it opens a case for the agronomist. Here it prints.)
 
-### Run it
-
-1. **"The leaves on East block are turning yellow."** `[route] agronomist`, and not a single `[tool]` line: the agent never ran.
-2. **"A line burst yesterday. Half of North block got no water."** Is it `urgent`?
-3. **"Can I skip watering North block for the whole week?"** Agent or agronomist?
-4. **"How long do I water North block today?"** Still `[route] agent`.
 
 # Exercises
 
-### :pencil2: Prompt details
-
-Remove one line from the prompts at a time, run the messages from the **Run it** sections again, and write down what changed:
-
-- In `SYSTEM_PROMPT`: "Never estimate or change it yourself." Then also ask: *"It rained 10 mm last night. How much less should I water today?"*
-- In `TRIAGE_PROMPT`: "or wants to water far from the plan". Then ask: *"Can I skip watering North block for the whole week?"*
-- In `TOOLS`: replace the description of `get_plan` with `"Get a plan."`. Does the agent still call it when it should?
-- In `SYSTEM_PROMPT`: "(not just today)". Then ask: *"It's very hot today, give North block 10% more."* Did it save a permanent adjustment for a one-day request?
-
-Run each one 3 times. Is the result the same every time? Keep your table. In the Langfuse tutorial you'll turn it into a dataset and score prompts automatically.
-
-### :pencil2: A guard node
-
-The prompt *asks* the agent to take the minutes only from `get_plan`. Make it a rule.
-
-Add a `check_plan` node between `agent` and `END`. If `get_plan` was called in this turn, the final answer must contain the `run_minutes` it returned. If it doesn't, the node adds a message for the agent ("Use the minutes from the plan.") and sends the graph back to `agent`. After 2 failed attempts, the grower gets the answer as is, and the case is logged for review.
-
-Draw the new graph first. Which fields does the state need now?
 
 ### :pencil2: A checkpointer in PostgreSQL
 
@@ -1074,48 +1020,26 @@ LangGraph has a checkpointer for PostgreSQL, and you already have a PostgreSQL f
 uv add langgraph-checkpoint-postgres "psycopg[binary]"
 ```
 
-Replace the `compile` line, and put the chat loop inside the `with`:
-
-```python
-from langgraph.checkpoint.postgres import PostgresSaver
-
-DB_URI = "postgresql://postgres:password@localhost:5432/agent"
-
-with PostgresSaver.from_conn_string(DB_URI) as checkpointer:
-    checkpointer.setup()                 # creates the tables. Safe to run every time
-    graph = builder.compile(checkpointer=checkpointer)
-
-    thread = 1
-    while ...                            # the chat loop, as before
-```
-
-1. Ask *"How long do I water North block today?"*. Stop the program (`exit`) and run it again. Ask *"And tomorrow?"*. Does it remember? Why does it work only because `thread` starts at `1` again?
-2. Look inside with `psql agent` and `\dt`. Which tables did `setup()` create? Run `SELECT thread_id, checkpoint_id FROM checkpoints;`. How many checkpoints does one question create, and why? (Hint: one per node.)
-3. Ask for an emitter change, and when it asks `CONFIRM`, kill the program with `Ctrl+C`. Run it again. The conversation is still paused in the database, but the chat loop doesn't know. At startup, check `graph.get_state(config).interrupts`. If it isn't empty, ask the grower and continue with `Command(resume=answer)`.
-4. Give North block +15%, and restart. The conversation survived, but the adjustment didn't. Why? Move `ADJUSTMENTS` to a table in the same database.
+Use your coding agent to write a `PostgresSaver` that uses the `agent` database. Test the checkpointer by starting a conversation, stopping the program, and restarting it. The conversation should continue where it left off.
 
 ### :pencil2: The `agent-service`
 
 Make the agent a service of AgroPilot, like the others: `services/agent-service`, FastAPI, port `8003`.
 
-- **FR-A.1** `POST /v1/chat` with `{"thread_id", "message"}` returns `{"reply"}`, or `{"pending": {"tool", "input"}}` when the graph waits for a confirmation.
-- **FR-A.2** `POST /v1/chat/{thread_id}/resume` with `{"approved": true|false}` continues the paused conversation.
-- **FR-A.3** The farm comes from an `X-Farm-Id` header, set by the frontend, never from the message. (Real login comes later.)
-- **FR-A.4** When Bedrock, the planner or the registry is down: `503`, `code`: `UPSTREAM_UNAVAILABLE`, and the `detail` says which.
-- **FR-A.5** Conversations and plan adjustments survive a restart of the service: a PostgreSQL checkpointer, and a table for the adjustments.
-- **FR-A.6** The frontend has a chat on the plot page. A pending action shows **Confirm** and **Cancel** buttons, not a text question.
+Use brainstorming to define the functional requirements. 
+
+A few notes: 
+
+-  The farm comes from an `X-Farm-Id` header, set by the frontend.
+- Conversations and plan adjustments survive a restart of the service: a PostgreSQL checkpointer, and a table for the adjustments.
+- The frontend should have a chat page.
 
 The URLs, the model id, and the keys come from `.env` through `config.py`, as in every other service.
 
-### :pencil2: A growing conversation
 
-The checkpointer keeps every message, and `agent` sends all of them to the model on every turn. After 50 turns, each answer costs 50 turns of tokens.
+### :pencil2: Graph Test without a model
 
-Send the model only the last 10 grower turns. Careful: Bedrock rejects a `toolResult` whose `toolUse` was cut off. Start the window at a `user` message that holds text, not tool results. What does the grower lose? Which of it would you move to long-term memory, and how?
-
-### :pencil2: Test without a model
-
-The edges and the code nodes are plain Python. Test them with `pytest`, without Bedrock and without the services (mock `httpx` as you did in P3). First move the chat loop under `if __name__ == "__main__":`, so the test can import `agent.py`:
+The edges and the code nodes are plain Python. Test them with `pytest`, without Bedrock and without the services (mock `httpx` as you did in P3). 
 
 - `after_triage` sends `route: "agronomist"` to `escalate`, and anything else to `agent`.
 - `after_agent` sends a message with `change_emitter` or `adjust_plan` to `approval`, and a text-only message to `END`.
@@ -1123,4 +1047,4 @@ The edges and the code nodes are plain Python. Test them with `pytest`, without 
 - `tools` refuses a `plot_id` that isn't in `state["plots"]`.
 - `adjust_plan` refuses 50%, and `get_plan` turns 248 minutes into 285 after a +15% adjustment (clear `ADJUSTMENTS` between tests).
 
-These tests don't tell you whether the agent gives good answers. They tell you that its boundaries hold, whatever the model says.
+These tests don't tell you whether the agent gives good answers. They tell you that when the model calls a tool, the right code runs, and the right edges are taken.
