@@ -2,17 +2,16 @@
 
 ## The problem
 
-In the real world there is no closed formula of "this emitter, this soil, this spacing, so water 248 minutes, done". The field is messy, and that's why irrigation companies employ certified agronomists who answer growers' calls all day. Here is what lands on their phone on a normal morning:
+In the real world there is no closed formula of "this emitter, this soil, this spacing, so water 248 minutes, done". The field is messy, and that's why irrigation companies employ certified agronomists who answer growers' calls all day. 
 
-| The grower says | Why the planner can't handle it |
-|---|---|
-| "How long do I water North block today?" | The planner knows, but the grower is in the field with a phone, not in front of a dashboard. |
-| "The sandy corner of North block dries out first. Give it more." | A fact about this farm that no database field holds. It matters for every future plan. |
-| "A line burst yesterday. Half the block got no water." | The plan assumed everything worked. |
-| "We replaced the emitters on East block." | The registry is now wrong, and every future plan with it. |
-| "The leaves on East block are turning yellow." | Nobody should answer this with code. It needs a human expert, **now**. |
+For example:
 
-You can't write an `if` for each of these. There are too many, they combine, they change every seasonץץץ
+- "How long do I water North block today?"
+- "The sandy corner of North block dries out first. Give it more."
+- "A line burst yesterday. Half the block got no water."
+- "The leaves on East block are turning yellow."
+
+You can't write an `if` for each of these. There are too many, they combine, they change every season...
 
 And you can't hire an agronomist for every 200 growers.
 
