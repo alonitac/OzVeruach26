@@ -254,6 +254,15 @@ Please complete the Onboarding tutorial **before the course begins (01/11/26)**:
  <td align="center"><a href="tutorials/ai_agents_langgraph.md#exercises"><img src="https://exit-zero-academy.github.io/DevOpsTheHardWayAssets/img/pen.png" /></a></td>
 </tr>
 
+<tr>
+ <td>21</td>
+ <td>AI</td>
+ <td><a href="tutorials/ai_langfuse.md">Agent observability with Langfuse</a></td>
+ <td align="center"></td>
+ <td align="center"></td>
+ <td align="center"></td>
+</tr>
+
 
 
 </table>
