@@ -263,6 +263,15 @@ Please complete the Onboarding tutorial **before the course begins (01/11/26)**:
  <td align="center"></td>
 </tr>
 
+<tr>
+ <td>22</td>
+ <td>AI</td>
+ <td><a href="tutorials/ai_mcp.md">Model Context Protocol (MCP)</a></td>
+ <td align="center"></td>
+ <td align="center"></td>
+ <td align="center"></td>
+</tr>
+
 
 
 </table>
