@@ -272,6 +272,34 @@ Please complete the Onboarding tutorial **before the course begins (01/11/26)**:
  <td align="center"></td>
 </tr>
 
+<tr>
+ <td>23</td>
+ <td>Docker</td>
+ <td><a href="tutorials/docker_containers.md">Docker containers</a></td>
+ <td align="center"><a target="_blank" href="https://exit-zero-
+academy.github.io/DevOpsTheHardWayAssets/slides/bgu_docker_intro.html"><img src="https://exit-zero-academy.github.io/DevOpsTheHardWayAssets/img/slides.png" /></a></td>
+ <td align="center"><a target="_blank" href="https://exit-zero-academy.github.io/DevOpsTheHardWayAssets/multichoice-questions/docker_containers_oz.html"><img src="https://exit-zero-academy.github.io/DevOpsTheHardWayAssets/img/qm.png" /></a></td>
+ <td align="center"><a href="tutorials/docker_containers.md#exercises"><img src="https://exit-zero-academy.github.io/DevOpsTheHardWayAssets/img/pen.png" /></a></td>
+</tr>
+
+<!-- <tr>
+ <td>24</td>
+ <td>Docker</td>
+ <td><a href="tutorials/docker_images.md">Docker images</a></td>
+ <td align="center"></td>
+ <td align="center"></td>
+ <td align="center"><a href="tutorials/docker_images.md#exercises"><img src="https://exit-zero-academy.github.io/DevOpsTheHardWayAssets/img/pen.png" /></a></td>
+</tr>
+
+<tr>
+ <td>25</td>
+ <td>Docker</td>
+ <td><a href="tutorials/docker_compose.md">Docker Compose</a></td>
+ <td align="center"></td>
+ <td align="center"></td>
+ <td align="center"><a href="tutorials/docker_compose.md#exercises"><img src="https://exit-zero-academy.github.io/DevOpsTheHardWayAssets/img/pen.png" /></a></td>
+</tr> -->
+
 
 
 </table>
