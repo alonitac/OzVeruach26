@@ -309,6 +309,14 @@ academy.github.io/DevOpsTheHardWayAssets/slides/bgu_docker_intro.html"><img src=
  <td align="center"><a href="tutorials/git_workflows.md#exercises"><img src="https://exit-zero-academy.github.io/DevOpsTheHardWayAssets/img/pen.png" /></a></td>
 </tr>
 
+<tr>
+ <td>27</td>
+ <td>AI</td>
+ <td><a href="tutorials/ai_mcp_servers.md">Building MCP servers</a></td>
+ <td align="center"></td>
+ <td align="center"></td>
+ <td align="center"><a href="tutorials/ai_mcp_servers.md#exercises"><img src="https://exit-zero-academy.github.io/DevOpsTheHardWayAssets/img/pen.png" /></a></td>
+</tr>
 
 
 </table>
