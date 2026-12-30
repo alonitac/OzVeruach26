@@ -266,6 +266,15 @@ Please complete the Onboarding tutorial **before the course begins (01/11/26)**:
 <tr>
  <td>22</td>
  <td>AI</td>
+ <td><a href="tutorials/ai_langfuse_experiments.md">Prompt management and agent experiments with Langfuse</a></td>
+ <td align="center"></td>
+ <td align="center"></td>
+ <td align="center"><a href="tutorials/ai_langfuse_experiments.md#exercises"><img src="https://exit-zero-academy.github.io/DevOpsTheHardWayAssets/img/pen.png" /></a></td>
+</tr>
+
+<tr>
+ <td>23</td>
+ <td>AI</td>
  <td><a href="tutorials/ai_mcp.md">Model Context Protocol (MCP)</a></td>
  <td align="center"></td>
  <td align="center"></td>
@@ -273,7 +282,7 @@ Please complete the Onboarding tutorial **before the course begins (01/11/26)**:
 </tr>
 
 <tr>
- <td>23</td>
+ <td>24</td>
  <td>Docker</td>
  <td><a href="tutorials/docker_containers.md">Docker containers</a></td>
  <td align="center"><a target="_blank" href="https://exit-zero-
@@ -283,7 +292,7 @@ academy.github.io/DevOpsTheHardWayAssets/slides/bgu_docker_intro.html"><img src=
 </tr>
 
 <tr>
- <td>24</td>
+ <td>25</td>
  <td>Docker</td>
  <td><a href="tutorials/docker_images.md">Docker images</a></td>
  <td align="center"></td>
@@ -292,7 +301,7 @@ academy.github.io/DevOpsTheHardWayAssets/slides/bgu_docker_intro.html"><img src=
 </tr>
 
 <tr>
- <td>25</td>
+ <td>26</td>
  <td>Docker</td>
  <td><a href="tutorials/docker_compose.md">Docker Compose</a></td>
  <td align="center"></td>
@@ -301,7 +310,7 @@ academy.github.io/DevOpsTheHardWayAssets/slides/bgu_docker_intro.html"><img src=
 </tr>
 
 <tr>
- <td>26</td>
+ <td>27</td>
  <td>Git</td>
  <td><a href="tutorials/git_workflows.md">Git workflows</a></td>
  <td align="center"></td>
@@ -310,12 +319,21 @@ academy.github.io/DevOpsTheHardWayAssets/slides/bgu_docker_intro.html"><img src=
 </tr>
 
 <tr>
- <td>27</td>
+ <td>28</td>
  <td>AI</td>
  <td><a href="tutorials/ai_mcp_servers.md">Building MCP servers</a></td>
  <td align="center"></td>
  <td align="center"></td>
  <td align="center"><a href="tutorials/ai_mcp_servers.md#exercises"><img src="https://exit-zero-academy.github.io/DevOpsTheHardWayAssets/img/pen.png" /></a></td>
+</tr>
+
+<tr>
+ <td>29</td>
+ <td>AI</td>
+ <td><a href="tutorials/ai_langfuse_experiments.md">Prompt management and agent experiments with Langfuse</a></td>
+ <td align="center"></td>
+ <td align="center"></td>
+ <td align="center"></td>
 </tr>
 
 
